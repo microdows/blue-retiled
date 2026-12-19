@@ -43,6 +43,12 @@ class Program
         downloader.Updates = toDownload;
         dynamic downloadResult = downloader.Download();
         Console.WriteLine("Download result: " + downloadResult.ResultCode);
+        Console.WriteLine("Installing...");
+        dynamic installer = session.CreateUpdateInstaller();
+        installer.Updates = toDownload;
+        dynamic installResult = installer.Install();
+        Console.WriteLine("Install result: " + installResult.ResultCode);
+        Console.WriteLine("Reboot required: " + installResult.RebootRequired);
         Console.ReadKey();
     }
 }
