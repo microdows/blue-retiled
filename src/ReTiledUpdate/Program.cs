@@ -19,6 +19,14 @@ class Program
         foreach (dynamic update in result.Updates)
         {
             Console.WriteLine("Update: " + update.Title);
+            decimal sizeMb = update.MaxDownloadSize / 1024 / 1024;
+            Console.WriteLine("     Size: " + sizeMb.ToString("0.00") + " MB");
+            string severity = update.MsrcSeverity;
+            if (string.IsNullOrEmpty(severity))
+            {
+                severity = "Not rated";
+            }
+            Console.WriteLine("     Severity: " + severity);
         }
         Console.ReadKey();
     }
