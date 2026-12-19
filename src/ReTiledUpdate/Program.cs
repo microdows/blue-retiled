@@ -38,6 +38,12 @@ class Program
 
         }
         Console.WriteLine("Selected updates to download: " + toDownload.Count);
+        if (toDownload.Count == 0)
+        {
+            Console.WriteLine("No new updates found.");
+            Console.ReadKey();
+            return;
+        }
         Console.WriteLine("Downloading...");
         dynamic downloader = session.CreateUpdateDownloader();
         downloader.Updates = toDownload;
