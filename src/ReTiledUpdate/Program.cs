@@ -15,6 +15,9 @@ class Program
 
         Console.WriteLine("Result code: " + result.ResultCode);
         Console.WriteLine("Updates Found: " + result.Updates.Count);
+
+        Type collectionType = Type.GetTypeFromProgID("Microsoft.Update.UpdateColl");
+        dynamic toDownload = Activator.CreateInstance(collectionType);
         
         foreach (dynamic update in result.Updates)
         {
@@ -27,7 +30,19 @@ class Program
                 severity = "Not rated";
             }
             Console.WriteLine("     Severity: " + severity);
+
+            if (update.Title.Contains("KB3061512"))
+            {
+                toDownload.Add(update);
+            }
+
         }
+        Console.WriteLine("Selected updates to download: " + toDownload.Count);
+        Console.WriteLine("Downloading...");
+        dynamic downloader = session.CreateUpdateDownloader();
+        downloader.Updates = toDownload;
+        dynamic downloadResult = downloader.Download();
+        Console.WriteLine("Download result: " + downloadResult.ResultCode);
         Console.ReadKey();
     }
 }
