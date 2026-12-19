@@ -5,5 +5,9 @@
     <TargetFramework>net451</TargetFramework>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+    
+    <ItemGroup>
+  <Reference Include="Microsoft.CSharp" />
+</ItemGroup>
 
 </Project>
