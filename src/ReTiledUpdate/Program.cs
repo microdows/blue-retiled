@@ -7,6 +7,7 @@ class Program
         int installed;
 
         try {
+            CheckMicrodowsServer();
 
         do
         {
@@ -23,6 +24,17 @@ class Program
             Console.ReadKey();
         }
     }
+
+    static void CheckMicrodowsServer()
+    {
+        Console.WriteLine("Contacting Microdows Update Server...");
+        using (var client = new System.Net.Http.HttpClient())
+        {
+            string reponse = client.GetStringAsync("http://localhost:5232/retiled").Result;
+            Console.WriteLine("Server Say : " + reponse);
+        }
+    }
+
      static int RunUpdateCycle()
     {
         Console.WriteLine("Microdows Blue: ReTiled");
