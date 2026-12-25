@@ -4,6 +4,18 @@ class Program
 {
     static void Main()
     {
+        int installed;
+        do
+        {
+            installed = RunUpdateCycle();
+        }
+        while (installed > 0);
+
+        Console.WriteLine("All updates are now installed ! GG MY BRO WHOOOO");
+        Console.ReadKey();
+    }
+     static int RunUpdateCycle()
+    {
         Console.WriteLine("Microdows Blue: ReTiled");
         Console.WriteLine("Running on: " + Environment.OSVersion);
         Console.WriteLine("Search for updates...");
@@ -42,7 +54,7 @@ class Program
         {
             Console.WriteLine("No new updates found.");
             Console.ReadKey();
-            return;
+            return 0;
         }
 
         Console.WriteLine("Downloading...");
@@ -56,6 +68,7 @@ class Program
         dynamic installResult = installer.Install();
         Console.WriteLine("Install result: " + installResult.ResultCode);
         Console.WriteLine("Reboot required: " + installResult.RebootRequired);
-        Console.ReadKey();
+        return toDownload.Count;
     }
+    
 }
