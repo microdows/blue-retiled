@@ -5,6 +5,9 @@ class Program
     static void Main()
     {
         int installed;
+
+        try {
+
         do
         {
             installed = RunUpdateCycle();
@@ -13,6 +16,12 @@ class Program
 
         Console.WriteLine("All updates are now installed ! GG MY BRO WHOOOO");
         Console.ReadKey();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error: " + ex.Message);
+            Console.ReadKey();
+        }
     }
      static int RunUpdateCycle()
     {
