@@ -31,7 +31,7 @@ class Program
             }
             Console.WriteLine("     Severity: " + severity);
 
-            if (update.Title.Contains("KB3061512"))
+            if (severity == "Critical")
             {
                 toDownload.Add(update);
             }
