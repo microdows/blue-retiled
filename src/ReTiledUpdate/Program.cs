@@ -31,7 +31,7 @@ class Program
             }
             Console.WriteLine("     Severity: " + severity);
 
-            if (severity == "Critical")
+            if (!update.BrowseOnly)
             {
                 toDownload.Add(update);
             }
@@ -44,6 +44,7 @@ class Program
             Console.ReadKey();
             return;
         }
+
         Console.WriteLine("Downloading...");
         dynamic downloader = session.CreateUpdateDownloader();
         downloader.Updates = toDownload;
