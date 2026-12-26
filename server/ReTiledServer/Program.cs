@@ -1,5 +1,6 @@
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
+app.Urls.Add("http://0.0.0.0:5232");
 
 app.Use(async (context, next) =>
 
@@ -24,5 +25,10 @@ app.Use(async (context, next) =>
 
 app.MapGet("/", () => "Hello World!");
 app.MapGet("/retiled", () => "Microdows Blue: ReTiled update server are Still Alive & he Want You Gone");
+app.MapMethods("/selfupdate/wuident.cab", new[] { "GET", "HEAD" }, () =>
+{
+    Console.WriteLine(">>> Dude Windows Update asked for wuident.cab");
+    return Results.File(Path.Combine(Directory.GetCurrentDirectory(), "wuident.cab"), "application/vnd.ms-cab-compressed");
+});
 
 app.Run();
