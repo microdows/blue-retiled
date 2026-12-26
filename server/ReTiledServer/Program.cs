@@ -7,6 +7,18 @@ app.Use(async (context, next) =>
     Console.WriteLine("---Request received ---");
     Console.WriteLine("Method: " + context.Request.Method);
     Console.WriteLine("Path: " + context.Request.Path);
+
+    context.Request.EnableBuffering();
+    using (var reader = new System.IO.StreamReader(context.Request.Body, System.Text.Encoding.UTF8, true, 1024, true))
+    {
+        String body = await reader.ReadToEndAsync();
+        if (!string.IsNullOrEmpty(body))
+        {
+            Console.WriteLine("Body: ");
+            Console.WriteLine(body);
+        }
+        context.Request.Body.Position = 0;
+    }
     await next();
 });
 
