@@ -5,21 +5,17 @@ using System.IO;
 
 class Program
 {
+    static readonly string[] Exclus =
+        { "WinSxS", "SoftwareDistribution", "Installer", "Temp", "Prefetch", "Logs" };
+
     static int Main()
     {
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        string system32 = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess
-            ? Path.Combine(windows, "Sysnative")
-            : Path.Combine(windows, "System32");
+        bool redirige = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess;
 
         List<string> lignes = new List<string>();
         lignes.Add("Dossier;Fichier;Version");
-        Inventorier(system32, "System32", lignes);
-        Inventorier(Path.Combine(system32, "drivers"), "drivers", lignes);
-        Inventorier(windows, "Windows", lignes);
-        string syswow64 = Path.Combine(windows, "SysWOW64");
-        if (Directory.Exists(syswow64))
-            Inventorier(syswow64, "SysWOW64", lignes);
+        Parcourir(windows, "", windows, redirige, lignes);
 
         string sortie = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
             "inventaire-" + Environment.MachineName + ".csv");
@@ -28,17 +24,53 @@ class Program
         return 0;
     }
 
-    static void Inventorier(string dossier, string nom, List<string> lignes)
+    static void Parcourir(string dossier, string relatif, string windows, bool redirige, List<string> lignes)
     {
-        foreach (string fichier in Directory.GetFiles(dossier))
+        string[] fichiers;
+        string[] sousDossiers;
+        try
+        {
+            fichiers = Directory.GetFiles(dossier);
+            sousDossiers = Directory.GetDirectories(dossier);
+        }
+        catch (UnauthorizedAccessException) { return; }
+        catch (IOException) { return; }
+
+        string nomDossier = relatif == "" ? "Windows" : relatif;
+        foreach (string fichier in fichiers)
         {
             string ext = Path.GetExtension(fichier).ToLowerInvariant();
             if (ext != ".dll" && ext != ".exe" && ext != ".sys") continue;
 
-            FileVersionInfo info = FileVersionInfo.GetVersionInfo(fichier);
-            string version = info.FileMajorPart + "." + info.FileMinorPart + "."
-                           + info.FileBuildPart + "." + info.FilePrivatePart;
-            lignes.Add(nom + ";" + Path.GetFileName(fichier) + ";" + version);
+            try
+            {
+                FileVersionInfo info = FileVersionInfo.GetVersionInfo(fichier);
+                string version = info.FileMajorPart + "." + info.FileMinorPart + "."
+                               + info.FileBuildPart + "." + info.FilePrivatePart;
+                lignes.Add(nomDossier + ";" + Path.GetFileName(fichier) + ";" + version);
+            }
+            catch (Exception) { }
         }
+
+        foreach (string sous in sousDossiers)
+        {
+            string nom = Path.GetFileName(sous);
+            if (relatif == "" && EstExclu(nom)) continue;
+            if ((new DirectoryInfo(sous).Attributes & FileAttributes.ReparsePoint) != 0) continue;
+
+            string chemin = sous;
+            if (redirige && relatif == "" && nom.Equals("System32", StringComparison.OrdinalIgnoreCase))
+                chemin = Path.Combine(windows, "Sysnative");
+
+            string rel = relatif == "" ? nom : relatif + "\\" + nom;
+            Parcourir(chemin, rel, windows, redirige, lignes);
+        }
+    }
+
+    static bool EstExclu(string nom)
+    {
+        foreach (string e in Exclus)
+            if (e.Equals(nom, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 }
