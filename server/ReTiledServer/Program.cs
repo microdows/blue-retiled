@@ -173,6 +173,65 @@ app.MapGet("/appex/DesktopTile/LiveTileSecondPage", async (HttpRequest req) => a
 app.MapGet("/{chemin}/Badge", () => Results.Text("<badge value=\"none\"/>", "text/xml"));
 app.MapGet("/appex/DesktopTile/Badge", () => Results.Text("<badge value=\"none\"/>", "text/xml"));
 
+// Meteo mondiale : la liste des villes (WorldCities.json) et leur meteo, un continent a la fois
+JsonNode villesDuMonde = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "WorldCities.json")))!;
+app.MapGet("/appex/DesktopInApp/WorldWeather", async (HttpRequest req) =>
+{
+    string continent = req.Query["scn"].ToString();
+    string unit = req.Query["unit"].ToString().ToUpper() == "F" ? "F" : "C";
+    Console.WriteLine(">>> Meteo mondiale demandee pour " + continent);
+    JsonArray? villes = villesDuMonde[continent]?.AsArray();
+    if (villes == null || villes.Count == 0) return Results.Text("[]", "application/json");
+
+    var lats = new List<string>();
+    var lons = new List<string>();
+    foreach (JsonNode? v in villes)
+    {
+        lats.Add(((double)v!["lat"]!).ToString(CultureInfo.InvariantCulture));
+        lons.Add(((double)v!["lon"]!).ToString(CultureInfo.InvariantCulture));
+    }
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + string.Join(",", lats) + "&longitude=" + string.Join(",", lons)
+        + "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
+    if (unit == "F") url += "&temperature_unit=fahrenheit";
+
+    using var http = new HttpClient();
+    JsonArray resultats = JsonNode.Parse(await http.GetStringAsync(url))!.AsArray();
+
+    var liste = new JsonArray();
+    for (int i = 0; i < villes.Count && i < resultats.Count; i++)
+    {
+        JsonNode om = resultats[i]!;
+        bool jour = (int)om["current"]!["is_day"]! == 1;
+        var (icone, texte) = Ciel((int)om["current"]!["weather_code"]!, jour);
+        var meteo = new JsonObject
+        {
+            ["TempUnit"] = unit,
+            ["CurrentConditionProvider"] = "Open-Meteo",
+            ["CurrentWeather"] = new JsonObject
+            {
+                ["Temperature"] = Math.Round((double)om["current"]!["temperature_2m"]!),
+                ["IconCode"] = icone,
+                ["Caption"] = texte,
+                ["DayNightIndicator"] = jour ? "d" : "n"
+            },
+            ["TempHigh"] = Math.Round((double)om["daily"]!["temperature_2m_max"]![0]!),
+            ["TempLow"] = Math.Round((double)om["daily"]!["temperature_2m_min"]![0]!),
+            ["AlertsCount"] = 0
+        };
+        var enveloppe = new JsonObject
+        {
+            ["BdiGeneric_BingResponse_1_0"] = new JsonObject { ["Responses"] = new JsonArray(meteo) }
+        };
+        liste.Add(new JsonObject
+        {
+            ["Location"] = new JsonObject { ["Name"] = (string)villes[i]!["id"]! },
+            ["WeatherResponse"] = enveloppe.ToJsonString(),
+            ["FetchTime"] = DateTime.UtcNow.ToString("o")
+        });
+    }
+    return Results.Text(liste.ToJsonString(), "application/json");
+});
+
 app.MapFallback(() =>
 {
     Console.WriteLine(">>> Demande inconnue, on repond 200 vide");

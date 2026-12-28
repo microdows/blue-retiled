@@ -1,0 +1,446 @@
+{
+  "World": [
+    {
+      "id": "Los Angeles, CA",
+      "lat": 34.05,
+      "lon": -118.25
+    },
+    {
+      "id": "New Delhi, India",
+      "lat": 28.61,
+      "lon": 77.21
+    },
+    {
+      "id": "Rio de Janeiro, Brazil",
+      "lat": -22.98,
+      "lon": -43.19
+    },
+    {
+      "id": "Paris, France",
+      "lat": 48.86,
+      "lon": 2.34
+    },
+    {
+      "id": "Beijing",
+      "lat": 39.91,
+      "lon": 116.39
+    },
+    {
+      "id": "Cape Town, South Africa",
+      "lat": -33.92,
+      "lon": 18.42
+    },
+    {
+      "id": "Sydney, Australia",
+      "lat": -33.87,
+      "lon": 151.21
+    },
+    {
+      "id": "New York, NY",
+      "lat": 40.71,
+      "lon": -74.01
+    },
+    {
+      "id": "Buenos Aires, Argentina",
+      "lat": -34.61,
+      "lon": -58.37
+    },
+    {
+      "id": "Tokyo, Japan",
+      "lat": 35.68,
+      "lon": 139.81
+    },
+    {
+      "id": "Cairo, Egypt",
+      "lat": 30.06,
+      "lon": 31.25
+    },
+    {
+      "id": "Moscow, Russia",
+      "lat": 55.76,
+      "lon": 37.62
+    },
+    {
+      "id": "Melbourne, Australia",
+      "lat": -37.82,
+      "lon": 144.97
+    }
+  ],
+  "NorthAmerica": [
+    {
+      "id": "Toronto, Canada",
+      "lat": 43.65,
+      "lon": -79.39
+    },
+    {
+      "id": "Juneau, AK",
+      "lat": 58.3,
+      "lon": -134.41
+    },
+    {
+      "id": "Cancún, Mexico",
+      "lat": 21.1,
+      "lon": -86.77
+    },
+    {
+      "id": "Seattle, WA",
+      "lat": 47.6,
+      "lon": -122.33
+    },
+    {
+      "id": "Chicago, Illinois",
+      "lat": 41.88,
+      "lon": -87.63
+    },
+    {
+      "id": "San Francisco, CA",
+      "lat": 37.78,
+      "lon": -122.42
+    },
+    {
+      "id": "Mexico City, Mexico",
+      "lat": 19.43,
+      "lon": -99.13
+    },
+    {
+      "id": "Miami, FL",
+      "lat": 25.73,
+      "lon": -80.24
+    },
+    {
+      "id": "Los Angeles, CA",
+      "lat": 34.05,
+      "lon": -118.25
+    },
+    {
+      "id": "New York, NY",
+      "lat": 40.71,
+      "lon": -74.01
+    },
+    {
+      "id": "Washington, DC",
+      "lat": 38.89,
+      "lon": -77.03
+    },
+    {
+      "id": "Vancouver, Canada",
+      "lat": 49.26,
+      "lon": -123.11
+    }
+  ],
+  "Europe": [
+    {
+      "id": "Berlin, Germany",
+      "lat": 52.52,
+      "lon": 13.38
+    },
+    {
+      "id": "Barcelona, Spain",
+      "lat": 41.39,
+      "lon": 2.17
+    },
+    {
+      "id": "London, United Kingdom",
+      "lat": 51.51,
+      "lon": -0.13
+    },
+    {
+      "id": "Helsinki, Finland",
+      "lat": 60.17,
+      "lon": 24.93
+    },
+    {
+      "id": "Athens, Greece",
+      "lat": 37.98,
+      "lon": 23.74
+    },
+    {
+      "id": "Vienna, Austria",
+      "lat": 48.2,
+      "lon": 16.37
+    },
+    {
+      "id": "Moscow, Russia",
+      "lat": 55.76,
+      "lon": 37.62
+    },
+    {
+      "id": "Paris, France",
+      "lat": 48.86,
+      "lon": 2.34
+    },
+    {
+      "id": "Kyiv, Ukraine",
+      "lat": 50.44,
+      "lon": 30.52
+    },
+    {
+      "id": "Rome, Italy",
+      "lat": 41.9,
+      "lon": 12.5
+    },
+    {
+      "id": "Amsterdam, Netherlands",
+      "lat": 52.37,
+      "lon": 4.89
+    },
+    {
+      "id": "Dublin, Ireland",
+      "lat": 53.35,
+      "lon": -6.25
+    }
+  ],
+  "SouthAmerica": [
+    {
+      "id": "Santiago, Chile",
+      "lat": -33.44,
+      "lon": -70.65
+    },
+    {
+      "id": "Brasília, Brazil",
+      "lat": -15.78,
+      "lon": -47.93
+    },
+    {
+      "id": "Bogota, Colombia",
+      "lat": 4.63,
+      "lon": -74.09
+    },
+    {
+      "id": "Lima, Peru",
+      "lat": -12.06,
+      "lon": -77.03
+    },
+    {
+      "id": "Asunción, Paraguay",
+      "lat": -25.3,
+      "lon": -57.63
+    },
+    {
+      "id": "Caracas, Venezuela",
+      "lat": 10.49,
+      "lon": -66.92
+    },
+    {
+      "id": "Buenos Aires, Argentina",
+      "lat": -34.61,
+      "lon": -58.37
+    },
+    {
+      "id": "Rio de Janeiro, Brazil",
+      "lat": -22.98,
+      "lon": -43.19
+    },
+    {
+      "id": "Quito, Ecuador",
+      "lat": -0.21,
+      "lon": -78.51
+    },
+    {
+      "id": "Georgetown, Guyana",
+      "lat": 6.81,
+      "lon": -58.15
+    },
+    {
+      "id": "Rio Gallegos, Argentina",
+      "lat": -51.62,
+      "lon": -69.22
+    },
+    {
+      "id": "La Paz, Bolivia",
+      "lat": -16.5,
+      "lon": -68.13
+    }
+  ],
+  "Oceania": [
+    {
+      "id": "Brisbane, Australia",
+      "lat": -27.47,
+      "lon": 153.02
+    },
+    {
+      "id": "Adelaide, Australia",
+      "lat": -34.93,
+      "lon": 138.6
+    },
+    {
+      "id": "Auckland, New Zealand",
+      "lat": -36.88,
+      "lon": 174.77
+    },
+    {
+      "id": "Port Moresby, Papua New Guinea",
+      "lat": -9.46,
+      "lon": 147.19
+    },
+    {
+      "id": "Perth, Australia",
+      "lat": -31.95,
+      "lon": 115.86
+    },
+    {
+      "id": "Hobart, Australia",
+      "lat": -42.88,
+      "lon": 147.33
+    },
+    {
+      "id": "Sydney, Australia",
+      "lat": -33.87,
+      "lon": 151.21
+    },
+    {
+      "id": "Melbourne, Australia",
+      "lat": -37.82,
+      "lon": 144.97
+    },
+    {
+      "id": "Darwin, Australia",
+      "lat": -12.47,
+      "lon": 130.84
+    },
+    {
+      "id": "Wellington, New Zealand",
+      "lat": -41.28,
+      "lon": 174.78
+    },
+    {
+      "id": "Arawa, Papua New Guinea",
+      "lat": -6.23,
+      "lon": 155.57
+    },
+    {
+      "id": "Suva, Fiji Islands",
+      "lat": -18.12,
+      "lon": 178.44
+    }
+  ],
+  "Asia": [
+    {
+      "id": "Singapore, Singapore",
+      "lat": 1.29,
+      "lon": 103.85
+    },
+    {
+      "id": "Beijing",
+      "lat": 39.91,
+      "lon": 116.39
+    },
+    {
+      "id": "New Delhi, India",
+      "lat": 28.61,
+      "lon": 77.21
+    },
+    {
+      "id": "Tokyo, Japan",
+      "lat": 35.68,
+      "lon": 139.81
+    },
+    {
+      "id": "Bangkok, Thailand",
+      "lat": 13.75,
+      "lon": 100.5
+    },
+    {
+      "id": "Dubai, United Arab Emirates",
+      "lat": 25.27,
+      "lon": 55.33
+    },
+    {
+      "id": "Istanbul, Turkey",
+      "lat": 41.04,
+      "lon": 28.99
+    },
+    {
+      "id": "Mumbai, India",
+      "lat": 18.97,
+      "lon": 72.83
+    },
+    {
+      "id": "Colombo, Sri Lanka",
+      "lat": 6.93,
+      "lon": 79.87
+    },
+    {
+      "id": "Baghdad, Iraq",
+      "lat": 33.34,
+      "lon": 44.39
+    },
+    {
+      "id": "Riyadh, Saudi Arabia",
+      "lat": 24.64,
+      "lon": 46.73
+    },
+    {
+      "id": "Shanghai",
+      "lat": 31.26,
+      "lon": 121.47
+    },
+    {
+      "id": "Seoul, South Korea",
+      "lat": 37.56,
+      "lon": 126.99
+    }
+  ],
+  "Africa": [
+    {
+      "id": "Nairobi, Kenya",
+      "lat": -1.28,
+      "lon": 36.82
+    },
+    {
+      "id": "Cape Town, South Africa",
+      "lat": -33.92,
+      "lon": 18.42
+    },
+    {
+      "id": "Cairo, Egypt",
+      "lat": 30.06,
+      "lon": 31.25
+    },
+    {
+      "id": "Lagos, Nigeria",
+      "lat": 6.45,
+      "lon": 3.39
+    },
+    {
+      "id": "Addis Ababa, Ethiopia",
+      "lat": 9.03,
+      "lon": 38.74
+    },
+    {
+      "id": "Casablanca, Morocco",
+      "lat": 33.59,
+      "lon": -7.62
+    },
+    {
+      "id": "Durban, South Africa",
+      "lat": -29.86,
+      "lon": 31.04
+    },
+    {
+      "id": "Victoria Falls, Zimbabwe",
+      "lat": -17.92,
+      "lon": 25.85
+    },
+    {
+      "id": "Ibadan, Nigeria",
+      "lat": 7.48,
+      "lon": 3.92
+    },
+    {
+      "id": "Alexandria, Egypt",
+      "lat": 31.19,
+      "lon": 29.89
+    },
+    {
+      "id": "Kampala, Uganda",
+      "lat": 0.33,
+      "lon": 32.59
+    },
+    {
+      "id": "Algiers, Algeria",
+      "lat": 36.74,
+      "lon": 3.09
+    }
+  ]
+}
