@@ -163,6 +163,16 @@ app.MapGet("/configservice.svc/imageconfig", (HttpRequest req) =>
     return Results.Text(reponse.ToJsonString(), "application/json");
 });
 
+// Meteo : la vignette dynamique de l'ecran d'accueil (c'est Windows qui la demande toutes les 30 min)
+app.MapGet("/{chemin}/LiveTileV2", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/appex/DesktopTile/LiveTileV2", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/{chemin}/PinnedTileV2", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/appex/DesktopTile/PinnedTileV2", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/{chemin}/LiveTileSecondPage", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/appex/DesktopTile/LiveTileSecondPage", async (HttpRequest req) => await Vignette(req));
+app.MapGet("/{chemin}/Badge", () => Results.Text("<badge value=\"none\"/>", "text/xml"));
+app.MapGet("/appex/DesktopTile/Badge", () => Results.Text("<badge value=\"none\"/>", "text/xml"));
+
 app.MapFallback(() =>
 {
     Console.WriteLine(">>> Demande inconnue, on repond 200 vide");
@@ -245,4 +255,76 @@ static JsonObject Photo(string fichier)
         ["BW_HERO_LOWRES"] = new JsonObject { ["path"] = fichier, ["w"] = 1920, ["h"] = 1080 },
         ["BW_TILE_PLACE"] = new JsonObject { ["path"] = fichier }
     };
+}
+
+// Construit la vignette (XML au format des vignettes Windows 8.1)
+static async Task<IResult> Vignette(HttpRequest req)
+{
+    string Lire(string a, string b) => req.Query[a].Count > 0 ? req.Query[a].ToString() : req.Query[b].ToString();
+    string lat = Lire("latitude", "lat");
+    string lon = Lire("longitude", "long");
+    string unit = Lire("tempUnit", "unit").ToUpper() == "F" ? "F" : "C";
+    string ville = req.Query["city"].ToString().Split(',')[0].Trim();
+    bool francais = req.Query["lang"].ToString().StartsWith("fr", StringComparison.OrdinalIgnoreCase);
+    Console.WriteLine(">>> Vignette demandee pour " + ville + " (" + lat + ", " + lon + ")");
+
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
+        + "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
+    if (unit == "F") url += "&temperature_unit=fahrenheit";
+    using var http = new HttpClient();
+    JsonNode om = JsonNode.Parse(await http.GetStringAsync(url))!;
+
+    bool jour = (int)om["current"]!["is_day"]! == 1;
+    var (icone, cle) = Ciel((int)om["current"]!["weather_code"]!, jour);
+    string texte = francais ? Francais(cle) : cle;
+    string temp = Math.Round((double)om["current"]!["temperature_2m"]!) + "°";
+    string mini = Math.Round((double)om["daily"]!["temperature_2m_min"]![0]!) + "°";
+    string maxi = Math.Round((double)om["daily"]!["temperature_2m_max"]![0]!) + "°";
+    string img = "ms-appx:///images/skycodes/89x89/" + icone + ".png";
+
+    string E(string t) => System.Security.SecurityElement.Escape(t);
+    string xml =
+        "<tile><visual version=\"2\">"
+      + "<binding template=\"TileSquare150x150PeekImageAndText01\" fallback=\"TileSquarePeekImageAndText01\">"
+      + "<image id=\"1\" src=\"" + img + "\"/>"
+      + "<text id=\"1\">" + E(temp) + "</text><text id=\"2\">" + E(ville) + "</text>"
+      + "<text id=\"3\">" + E(texte) + "</text><text id=\"4\">" + E(mini + " / " + maxi) + "</text></binding>"
+      + "<binding template=\"TileWide310x150SmallImageAndText02\" fallback=\"TileWideSmallImageAndText02\">"
+      + "<image id=\"1\" src=\"" + img + "\"/>"
+      + "<text id=\"1\">" + E(temp + " " + ville) + "</text><text id=\"2\">" + E(texte) + "</text>"
+      + "<text id=\"3\">" + E(mini + " / " + maxi) + "</text></binding>"
+      + "<binding template=\"TileSquare310x310SmallImageAndText01\">"
+      + "<image id=\"1\" src=\"" + img + "\"/>"
+      + "<text id=\"1\">" + E(temp + " " + ville) + "</text><text id=\"2\">" + E(texte) + "</text>"
+      + "<text id=\"3\">" + E(mini + " / " + maxi) + "</text></binding>"
+      + "</visual></tile>";
+    return Results.Text(xml, "text/xml; charset=utf-8");
+}
+
+// Les textes de la vignette ne passent pas par l'app : on les traduit nous-memes
+static string Francais(string cle)
+{
+    switch (cle)
+    {
+        case "Clear": return "Clair";
+        case "Mostly Sunny": return "Généralement ensoleillé";
+        case "Mostly Clear": return "Généralement clair";
+        case "Partly Cloudy": return "Partiellement nuageux";
+        case "Cloudy": return "Nuageux";
+        case "Haze": return "Brume";
+        case "Drizzle": return "Bruine";
+        case "Freezing Drizzle": return "Bruine verglaçante";
+        case "Light Rain": return "Petite pluie";
+        case "Rain": return "Pluie";
+        case "Heavy Rain": return "Forte pluie";
+        case "Freezing Rain": return "Pluie verglaçante";
+        case "Light Snow": return "Neige légère";
+        case "Snow": return "Neige";
+        case "Heavy Snow": return "Fortes chutes de neige";
+        case "Flurries": return "Averses de neige";
+        case "Rain Showers": return "Averses";
+        case "Snow Showers": return "Averses de neige";
+        case "Thunderstorms": return "Orages";
+        default: return cle;
+    }
 }
