@@ -288,6 +288,166 @@ app.MapGet("/appex/DesktopInApp/DayDrillDownData", async (HttpRequest req) =>
     return Results.Text(reponse.ToJsonString(), "application/json");
 });
 
+// ===== Cartes meteo (petite carte de l'accueil) =====
+// On fabrique nous-memes les images (PNG) a partir d'une grille de points Open-Meteo.
+var cartes = new System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>();
+
+app.MapGet("/cartes/{nom}", (string nom) =>
+{
+    if (cartes.TryGetValue(Path.GetFileName(nom), out var png))
+        return Results.File(png, "image/png");
+    return Results.NotFound();
+});
+
+app.MapGet("/weatherservice.svc/mapcluster", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    double lat = double.Parse(req.Query["lat"].ToString(), ci);
+    double lon = double.Parse(req.Query["long"].ToString(), ci);
+    Console.WriteLine(">>> Carte demandee pour " + lat + ", " + lon);
+
+    // Zone de la carte : comme l'exemple de Londres (32 degres de large, 16 de haut)
+    double ouest = lon - 16, est = lon + 16;
+    double nord = Math.Min(lat + 8, 80), sud = Math.Max(lat - 8, -80);
+
+    // Grille de 17 x 11 points, demandee en une seule fois a Open-Meteo
+    int nx = 17, ny = 11;
+    var lats = new List<string>(); var lons = new List<string>();
+    for (int j = 0; j < ny; j++)
+        for (int i = 0; i < nx; i++)
+        {
+            lats.Add((nord - (nord - sud) * j / (ny - 1)).ToString("0.##", ci));
+            lons.Add((ouest + (est - ouest) * i / (nx - 1)).ToString("0.##", ci));
+        }
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + string.Join(",", lats)
+        + "&longitude=" + string.Join(",", lons)
+        + "&current=temperature_2m,precipitation,cloud_cover&timezone=GMT";
+    using var http = new HttpClient();
+    JsonArray points = JsonNode.Parse(await http.GetStringAsync(url))!.AsArray();
+
+    var temp = new double[ny, nx]; var pluie = new double[ny, nx]; var nuages = new double[ny, nx];
+    for (int k = 0; k < points.Count; k++)
+    {
+        JsonNode c = points[k]!["current"]!;
+        temp[k / nx, k % nx] = (double?)c["temperature_2m"] ?? 0;
+        pluie[k / nx, k % nx] = (double?)c["precipitation"] ?? 0;
+        nuages[k / nx, k % nx] = (double?)c["cloud_cover"] ?? 0;
+    }
+
+    string snap = DateTime.UtcNow.ToString("MMddyyHH", ci) + "0000";
+    string id = Guid.NewGuid().ToString("N");
+    var bornes = new JsonObject
+    {
+        ["East"] = est.ToString("0.##", ci), ["North"] = nord.ToString("0.##", ci),
+        ["South"] = sud.ToString("0.##", ci), ["West"] = ouest.ToString("0.##", ci)
+    };
+
+    var types = new JsonArray();
+    void Ajouter(string type, string sousType, double[,] grille, Func<double, (byte, byte, byte, byte)> couleur)
+    {
+        string nom = id + "-" + type + ".png";
+        cartes[nom] = ImageCarte(grille, nord, sud, ouest, est, 364, 272, couleur);
+        types.Add(new JsonObject
+        {
+            ["Alpha"] = "1", ["Height"] = "272", ["Width"] = "364",
+            ["MapBounds"] = bornes.DeepClone(),
+            ["MapSubType"] = sousType, ["MapType"] = type,
+            ["PredictionTime"] = snap, ["SnapTime"] = snap,
+            ["Url"] = "http://" + req.Host + "/cartes/" + nom
+        });
+    }
+    Ajouter("temperature", "today", temp, CouleurTemperature);
+    Ajouter("precipitation", "forecast", pluie, CouleurPluie);
+    Ajouter("clouds", "forecast", nuages, CouleurNuages);
+
+    var reponse = new JsonObject { ["MapTypes"] = types, ["RegionName"] = "europe" };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+
+// ===== Reglages de la carte interactive Bing Maps v7 =====
+// Le vrai service de Microsoft (ecn.dev.virtualearth.net) ne repond plus (504) : on donne nos propres reglages.
+app.MapGet("/mapcontrol/mapconfiguration.ashx", (HttpRequest req) =>
+{
+    string culture = req.Query["culture"].ToString();
+    if (culture == "") culture = "en-US";
+    Console.WriteLine(">>> Reglages de carte Bing demandes (" + culture + ")");
+
+    // Les petits carres d'image (tuiles) viennent toujours des serveurs Bing
+    string tuiles = "{urischeme}ecn.t{subdomain}.tiles.virtualearth.net/tiles/";
+    // Les services qu'on ne remplace pas pointent vers une adresse vide de notre serveur
+    string vide = "{urischeme}" + req.Host + "/retiled/vide";
+
+    var reglages = new JsonObject
+    {
+        ["ishttpsenabled"] = false,
+        ["killSwitchEngaged"] = false,
+        ["versionNotSupported"] = false,
+        ["version"] = "7.0",
+        ["locale"] = culture,
+        ["tilegeneration"] = "1",
+        // Taille d'une tuile en pixels : sans elle, la carte fait des calculs avec "rien" et plante (Matrix3D.invert)
+        ["defaultTileSize"] = 256,
+        // Nombre de tuiles telechargees en meme temps
+        ["maxConcurrentTileDownloads"] = 8,
+        ["odmtilegeneration"] = "1",
+        ["roadUriFormat"] = tuiles + "r{quadkey}.jpeg?g={generation}&mkt={culture}&shading=hill",
+        ["roadUnlabeledUriFormat"] = tuiles + "r{quadkey}.jpeg?g={generation}&mkt={culture}&shading=hill&lbl=l0",
+        ["aerialUriFormat"] = tuiles + "a{quadkey}.jpeg?g={generation}",
+        ["aerialWithLabelsUriFormat"] = tuiles + "h{quadkey}.jpeg?g={generation}&mkt={culture}",
+        ["weatherLightUriFormat"] = tuiles + "r{quadkey}.jpeg?g={generation}&mkt={culture}&shading=hill",
+        ["weatherDarkUriFormat"] = tuiles + "a{quadkey}.jpeg?g={generation}",
+        // Calque des noms de villes par-dessus la meteo : pour l'instant une tuile transparente
+        ["weatherLightLabelUriFormat"] = "{urischeme}" + req.Host + "/retiled/tuile-vide.png?q={quadkey}",
+        ["weatherDarkLabelUriFormat"] = "{urischeme}" + req.Host + "/retiled/tuile-vide.png?q={quadkey}",
+        ["enhancedBirdseyeUriFormat"] = vide,
+        ["enhancedBirdseyeWithLabelsUriFormat"] = vide,
+        ["nativeBirdseyeUriFormat"] = vide,
+        ["nativeBirdseyeWithLabelsUriFormat"] = vide,
+        ["nativeBirdseyeMetadataUrl"] = vide,
+        ["elevationServiceUrl"] = vide,
+        ["bingMapsRESTServicesUrl"] = vide,
+        // La carte lit les mentions de copyright a chaque deplacement : sans cette adresse, elle plante
+        ["imageryCopyrightUrl"] = "{urischeme}" + req.Host + "/retiled/copyright",
+        ["logoBingMapsLink"] = "https://www.bing.com/maps",
+        ["logoBingSearchUrl"] = "https://www.bing.com/search?q={0}",
+        ["streetsideChunkMetadataUriFormat"] = vide,
+        ["streetsideGlobalMetadataUriFormat"] = vide,
+        ["streetsideSingleBlockLookupWithDataUriFormat"] = vide,
+        ["streetsideSingleBlockTokenLookupWithDataUriFormat"] = vide,
+        ["disableBirdseye"] = true,
+        ["disableStreetside"] = true,
+        ["disableVenueMaps"] = true,
+        ["disableAnalytics"] = true,
+        ["disableTasks"] = true,
+        ["disableMyPlaces"] = true,
+        ["disableMicroPOI"] = true,
+        ["allowCollinsBart"] = false,
+        ["allowOrdnanceSurvey"] = false
+    };
+    return Results.Text(reglages.ToJsonString(), "application/json");
+});
+
+// Mentions de copyright demandees par la carte Bing (fond de carte : Microsoft)
+app.MapGet("/retiled/copyright", () =>
+{
+    var copyright = new JsonObject
+    {
+        ["resourceSets"] = new JsonArray(new JsonObject
+        {
+            ["resources"] = new JsonArray(new JsonObject
+            {
+                ["displayCombinedLogo"] = false,
+                ["imageryProviders"] = new JsonArray("© Microsoft Corporation")
+            })
+        })
+    };
+    return Results.Text(copyright.ToJsonString(), "application/json");
+});
+
+// Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
+byte[] tuileVide = Png(256, 256, new byte[256 * 256 * 4]);
+app.MapGet("/retiled/tuile-vide.png", () => Results.File(tuileVide, "image/png"));
+
 app.MapFallback(() =>
 {
     Console.WriteLine(">>> Demande inconnue, on repond 200 vide");
@@ -442,4 +602,127 @@ static string Francais(string cle)
         case "Thunderstorms": return "Orages";
         default: return cle;
     }
+}
+
+// ===== Fabrication des images de carte =====
+
+// Dessine une image : chaque pixel prend la valeur de la grille (melangee entre les 4 points voisins)
+static byte[] ImageCarte(double[,] grille, double nord, double sud, double ouest, double est,
+    int largeur, int hauteur, Func<double, (byte, byte, byte, byte)> couleur)
+{
+    int ny = grille.GetLength(0), nx = grille.GetLength(1);
+    // La carte Bing est en projection "Mercator" : les lignes ne sont pas espacees regulierement en latitude
+    double mNord = Mercator(nord), mSud = Mercator(sud);
+    var pixels = new byte[largeur * hauteur * 4];
+    for (int y = 0; y < hauteur; y++)
+    {
+        double m = mNord + (mSud - mNord) * (y + 0.5) / hauteur;
+        double lat = Math.Atan(Math.Sinh(m)) * 180 / Math.PI;
+        double gy = Math.Clamp((nord - lat) / (nord - sud) * (ny - 1), 0, ny - 1);
+        for (int x = 0; x < largeur; x++)
+        {
+            double gx = (x + 0.5) / largeur * (nx - 1);
+            int i0 = (int)gx, j0 = (int)gy;
+            int i1 = Math.Min(i0 + 1, nx - 1), j1 = Math.Min(j0 + 1, ny - 1);
+            double fx = gx - i0, fy = gy - j0;
+            double v = grille[j0, i0] * (1 - fx) * (1 - fy) + grille[j0, i1] * fx * (1 - fy)
+                     + grille[j1, i0] * (1 - fx) * fy + grille[j1, i1] * fx * fy;
+            var (r, g, b, a) = couleur(v);
+            int p = (y * largeur + x) * 4;
+            pixels[p] = r; pixels[p + 1] = g; pixels[p + 2] = b; pixels[p + 3] = a;
+        }
+    }
+    return Png(largeur, hauteur, pixels);
+}
+
+static double Mercator(double lat)
+{
+    double r = lat * Math.PI / 180;
+    return Math.Log(Math.Tan(Math.PI / 4 + r / 2));
+}
+
+// Melange de couleurs entre des "paliers" (valeur -> couleur)
+static (byte, byte, byte, byte) Degrade(double v, (double v, byte r, byte g, byte b, byte a)[] paliers)
+{
+    if (v <= paliers[0].v) return (paliers[0].r, paliers[0].g, paliers[0].b, paliers[0].a);
+    for (int k = 1; k < paliers.Length; k++)
+    {
+        if (v <= paliers[k].v)
+        {
+            var p0 = paliers[k - 1]; var p1 = paliers[k];
+            double t = (v - p0.v) / (p1.v - p0.v);
+            return ((byte)(p0.r + (p1.r - p0.r) * t), (byte)(p0.g + (p1.g - p0.g) * t),
+                    (byte)(p0.b + (p1.b - p0.b) * t), (byte)(p0.a + (p1.a - p0.a) * t));
+        }
+    }
+    var d = paliers[^1];
+    return (d.r, d.g, d.b, d.a);
+}
+
+static (byte, byte, byte, byte) CouleurTemperature(double c) => Degrade(c, new (double, byte, byte, byte, byte)[]
+{
+    (-20, 120, 0, 160, 170), (-10, 40, 60, 220, 170), (0, 80, 190, 230, 170), (10, 90, 200, 90, 170),
+    (20, 240, 220, 60, 170), (30, 240, 130, 40, 170), (40, 200, 30, 30, 170)
+});
+
+static (byte, byte, byte, byte) CouleurPluie(double mm) => Degrade(mm, new (double, byte, byte, byte, byte)[]
+{
+    (0.05, 120, 180, 255, 0), (0.2, 120, 180, 255, 140), (1, 40, 100, 230, 190), (4, 240, 220, 60, 210), (10, 220, 40, 40, 230)
+});
+
+static (byte, byte, byte, byte) CouleurNuages(double pourcent) => Degrade(pourcent, new (double, byte, byte, byte, byte)[]
+{
+    (0, 255, 255, 255, 0), (100, 255, 255, 255, 220)
+});
+
+// Ecrit un fichier PNG a la main (sans bibliotheque) : signature + IHDR + IDAT + IEND
+static byte[] Png(int largeur, int hauteur, byte[] rgba)
+{
+    using var sortie = new MemoryStream();
+    sortie.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+
+    var ihdr = new byte[13];
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0), largeur);
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4), hauteur);
+    ihdr[8] = 8; ihdr[9] = 6; // 8 bits, couleurs RGBA
+    Morceau(sortie, "IHDR", ihdr);
+
+    using var compresse = new MemoryStream();
+    using (var z = new System.IO.Compression.ZLibStream(compresse, System.IO.Compression.CompressionLevel.Optimal, true))
+    {
+        for (int y = 0; y < hauteur; y++)
+        {
+            z.WriteByte(0); // pas de filtre sur la ligne
+            z.Write(rgba, y * largeur * 4, largeur * 4);
+        }
+    }
+    Morceau(sortie, "IDAT", compresse.ToArray());
+    Morceau(sortie, "IEND", Array.Empty<byte>());
+    return sortie.ToArray();
+}
+
+static void Morceau(Stream s, string type, byte[] donnees)
+{
+    var taille = new byte[4];
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(taille, donnees.Length);
+    s.Write(taille);
+    var corps = new byte[4 + donnees.Length];
+    System.Text.Encoding.ASCII.GetBytes(type).CopyTo(corps, 0);
+    donnees.CopyTo(corps, 4);
+    s.Write(corps);
+    var crc = new byte[4];
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(crc, Crc32(corps));
+    s.Write(crc);
+}
+
+static uint Crc32(byte[] donnees)
+{
+    uint crc = 0xFFFFFFFF;
+    foreach (byte b in donnees)
+    {
+        crc ^= b;
+        for (int k = 0; k < 8; k++)
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+    }
+    return ~crc;
 }
