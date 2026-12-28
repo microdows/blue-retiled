@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net451</TargetFramework>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+    <ItemGroup>
+  <None Update="Microdows.cer" CopyToOutputDirectory="PreserveNewest" />
+</ItemGroup>
+
+</Project>

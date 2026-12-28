@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<DefaultAssociations>
+  <Association Identifier="http" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier="https" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier=".htm" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier=".html" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier=".shtml" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier=".xht" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+  <Association Identifier=".xhtml" ProgId="SupermiumHTM" ApplicationName="Supermium" />
+</DefaultAssociations>

@@ -16,10 +16,11 @@ Microdows Blue: ReTiled aims to make it enjoyable again, one module at a time. T
 
 | Module | Goal | Status |
 |---|---|---|
-| **Update** | A custom client to find and install updates | 🔨 In progress |
-| **News** | A live tile with real news again | 📋 Planned |
-| **Browser** | A modern browser with a classic IE look | 📋 Planned |
+| **Update** | Brings updates back to the built-in Windows Update panel, including my own signed updates | ✅ Done |
+| **Security** | Modern TLS, system hardening and a monthly watch on new vulnerabilities | ✅ Done |
+| **Live tiles** | News, Weather and the other built-in apps working again | 🔨 Next |
 | **Store** | A new home for Windows 8.1 apps | 📋 Planned |
+| **Browser** | Supermium as the default browser, replacing Internet Explorer and the old Edge | 📋 Planned |
 | **Compatibility** | Help apps that refuse to run on 8.1 | 💡 Idea |
 
 ## Principles
