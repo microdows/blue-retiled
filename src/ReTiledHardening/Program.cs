@@ -73,6 +73,10 @@ class Program
         Protocole(hklm, "TLS 1.1", false);
         Protocole(hklm, "TLS 1.2", true);
 
+        // 14b. Chiffrement 3DES coupe (SWEET32)
+        Ecrire(hklm, @"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers\Triple DES 168", "Enabled", 0);
+        Ecrire(hklm, @"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers\Triple DES 168/168", "Enabled", 0);
+
         // 15. Programmes .NET et WinHTTP en TLS 1.2 (64 et 32 bits)
         RegistryKey vue32 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
         foreach (RegistryKey vue in new RegistryKey[] { hklm, vue32 })
