@@ -62,7 +62,7 @@ app.MapMethods("/appex/DesktopInApp/OverviewData", new[] { "GET", "POST" }, asyn
 
     string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
         + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,pressure_msl,visibility"
-        + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,wind_speed_10m_max,wind_direction_10m_dominant"
+        + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,wind_speed_10m_max,wind_direction_10m_dominant,relative_humidity_2m_mean"
         + "&timezone=auto&forecast_days=10";
     if (unit == "F") url += "&temperature_unit=fahrenheit&wind_speed_unit=mph";
 
@@ -92,6 +92,10 @@ app.MapMethods("/appex/DesktopInApp/OverviewData", new[] { "GET", "POST" }, asyn
     for (int i = 0; i < dates.Count; i++)
     {
         var (ic, tx) = Ciel((int)daily["weather_code"]![i]!, true);
+        var (icNuit, txNuit) = Ciel((int)daily["weather_code"]![i]!, false);
+        double pluie = (double?)daily["precipitation_probability_max"]![i] ?? 0;
+        double vent = Math.Round((double)daily["wind_speed_10m_max"]![i]!);
+        string sens = Boussole((double)daily["wind_direction_10m_dominant"]![i]!);
         jours.Add(new JsonObject
         {
             ["Date"] = Kif(DateTime.Parse((string)dates[i]!, CultureInfo.InvariantCulture)),
@@ -103,7 +107,14 @@ app.MapMethods("/appex/DesktopInApp/OverviewData", new[] { "GET", "POST" }, asyn
             ["WindSpeed"] = Math.Round((double)daily["wind_speed_10m_max"]![i]!),
             ["WindDirection"] = Boussole((double)daily["wind_direction_10m_dominant"]![i]!),
             ["IconCode"] = ic,
-            ["Caption"] = tx
+            ["Caption"] = tx,
+            ["Humidity"] = Math.Round((double?)daily["relative_humidity_2m_mean"]![i] ?? 0),
+            ["NightIconCode"] = icNuit,
+            ["NightProviderCaption"] = txNuit,
+            ["NightPrecipChance"] = pluie,
+            ["NightWindSpeed"] = vent,
+            ["NightWindDirection"] = sens,
+            ["NightHumidity"] = Math.Round((double?)daily["relative_humidity_2m_mean"]![i] ?? 0)
         });
     }
 
@@ -121,7 +132,7 @@ app.MapMethods("/appex/DesktopInApp/OverviewData", new[] { "GET", "POST" }, asyn
         ["AlertsCount"] = 0,
         ["IsTripPlanAvailable"] = false,
         ["IsMapsAvailable"] = false,
-        ["IsHourlyForecastByDayAvailable"] = false
+        ["IsHourlyForecastByDayAvailable"] = true
     };
     var racine = new JsonObject
     {
@@ -230,6 +241,51 @@ app.MapGet("/appex/DesktopInApp/WorldWeather", async (HttpRequest req) =>
         });
     }
     return Results.Text(liste.ToJsonString(), "application/json");
+});
+
+// Meteo : les previsions heure par heure (quand on clique sur un jour)
+app.MapGet("/appex/DesktopInApp/DayDrillDownData", async (HttpRequest req) =>
+{
+    string lat = req.Query["latitude"].ToString();
+    string lon = req.Query["longitude"].ToString();
+    string unit = req.Query["tempUnit"].ToString() == "F" ? "F" : "C";
+    Console.WriteLine(">>> Heure par heure demandee pour " + lat + ", " + lon);
+
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
+        + "&hourly=temperature_2m,apparent_temperature,precipitation_probability,weather_code,is_day"
+        + "&timezone=auto&forecast_days=10";
+    if (unit == "F") url += "&temperature_unit=fahrenheit";
+
+    using var http = new HttpClient();
+    JsonNode h = JsonNode.Parse(await http.GetStringAsync(url))!["hourly"]!;
+    JsonArray heures = h["time"]!.AsArray();
+
+    var jours = new JsonArray();
+    JsonObject? jourEnCours = null;
+    string dateEnCours = "";
+    for (int i = 0; i < heures.Count; i++)
+    {
+        DateTime moment = DateTime.Parse((string)heures[i]!, CultureInfo.InvariantCulture);
+        string date = moment.ToString("yyyy-MM-dd");
+        if (date != dateEnCours)
+        {
+            dateEnCours = date;
+            jourEnCours = new JsonObject { ["Tm"] = Kif(moment.Date), ["Hrly"] = new JsonArray() };
+            jours.Add(jourEnCours);
+        }
+        var (icone, texte) = Ciel((int)h["weather_code"]![i]!, (int)h["is_day"]![i]! == 1);
+        jourEnCours!["Hrly"]!.AsArray().Add(new JsonObject
+        {
+            ["Tm"] = Kif(moment),
+            ["Temp"] = Math.Round((double)h["temperature_2m"]![i]!),
+            ["FlsLke"] = Math.Round((double)h["apparent_temperature"]![i]!),
+            ["PrcpChnc"] = (double?)h["precipitation_probability"]![i] ?? 0,
+            ["Icn"] = icone,
+            ["Cptn"] = texte
+        });
+    }
+    var reponse = new JsonObject { ["hourly"] = new JsonObject { ["Days"] = jours } };
+    return Results.Text(reponse.ToJsonString(), "application/json");
 });
 
 app.MapFallback(() =>
