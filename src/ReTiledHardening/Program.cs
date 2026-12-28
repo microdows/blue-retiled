@@ -5,7 +5,7 @@ using Microsoft.Win32;
 
 class Program
 {
-    const int VersionDurcissement = 1;
+    const int VersionDurcissement = 2;
 
     static int Main()
     {
@@ -66,6 +66,26 @@ class Program
         Ecrire(hklm32, @"SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled", 0);
         hklm32.Close();
 
+        // 14. Pack TLS : vieux protocoles coupes, TLS 1.2 force
+        Protocole(hklm, "SSL 2.0", false);
+        Protocole(hklm, "SSL 3.0", false);
+        Protocole(hklm, "TLS 1.0", false);
+        Protocole(hklm, "TLS 1.1", false);
+        Protocole(hklm, "TLS 1.2", true);
+
+        // 15. Programmes .NET et WinHTTP en TLS 1.2 (64 et 32 bits)
+        RegistryKey vue32 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
+        foreach (RegistryKey vue in new RegistryKey[] { hklm, vue32 })
+        {
+            foreach (string net in new string[] { "v2.0.50727", "v4.0.30319" })
+            {
+                Ecrire(vue, @"SOFTWARE\Microsoft\.NETFramework\" + net, "SchUseStrongCrypto", 1);
+                Ecrire(vue, @"SOFTWARE\Microsoft\.NETFramework\" + net, "SystemDefaultTlsVersions", 1);
+            }
+            Ecrire(vue, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp", "DefaultSecureProtocols", 0x800);
+        }
+        vue32.Close();
+
         // Marqueur pour la regle de detection de WPP
         Ecrire(hklm, @"SOFTWARE\Microdows\ReTiled\Durcissement", "Version", VersionDurcissement);
         hklm.Close();
@@ -79,6 +99,16 @@ class Program
         RegistryKey k = racine.CreateSubKey(chemin);
         k.SetValue(nom, valeur, RegistryValueKind.DWord);
         k.Close();
+    }
+
+    static void Protocole(RegistryKey hklm, string nom, bool actif)
+    {
+        foreach (string cote in new string[] { "Client", "Server" })
+        {
+            string chemin = @"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\" + nom + "\\" + cote;
+            Ecrire(hklm, chemin, "Enabled", actif ? 1 : 0);
+            Ecrire(hklm, chemin, "DisabledByDefault", actif ? 0 : 1);
+        }
     }
 
     static string Systeme(string programme)
