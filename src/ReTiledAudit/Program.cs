@@ -6,7 +6,7 @@ using System.IO;
 class Program
 {
     static readonly string[] Exclus =
-        { "WinSxS", "SoftwareDistribution", "Installer", "Temp", "Prefetch", "Logs" };
+        { "WinSxS", "SoftwareDistribution", "Installer", "Temp", "Prefetch", "Logs", "servicing" };
 
     static int Main()
     {
@@ -56,6 +56,8 @@ class Program
         {
             string nom = Path.GetFileName(sous);
             if (relatif == "" && EstExclu(nom)) continue;
+            if (relatif.Equals("System32", StringComparison.OrdinalIgnoreCase)
+                && nom.Equals("DriverStore", StringComparison.OrdinalIgnoreCase)) continue;
             if ((new DirectoryInfo(sous).Attributes & FileAttributes.ReparsePoint) != 0) continue;
 
             string chemin = sous;
@@ -63,6 +65,7 @@ class Program
                 chemin = Path.Combine(windows, "Sysnative");
 
             string rel = relatif == "" ? nom : relatif + "\\" + nom;
+            if (relatif == "") Console.WriteLine("Analyse de " + rel + "...");
             Parcourir(chemin, rel, windows, redirige, lignes);
         }
     }
