@@ -18,7 +18,7 @@ Microdows Blue: ReTiled aims to make it enjoyable again, one module at a time. T
 |---|---|---|
 | **Update** | Brings updates back to the built-in Windows Update panel, including my own signed updates | ✅ Done |
 | **Security** | Modern TLS, system hardening and a monthly watch on new vulnerabilities | ✅ Done |
-| **Live tiles** | News, Weather and the other built-in apps working again | 🔨 Next |
+| **Live tiles** | The built-in Bing apps and their live tiles working again: Weather ✅, News ✅, Sports, Finance, Food & Drink, Health & Fitness, Travel | 🔨 In progress |
 | **Store** | A new home for Windows 8.1 apps | 📋 Planned |
 | **Browser** | Supermium as the default browser, replacing Internet Explorer and the old Edge | 📋 Planned |
 | **Compatibility** | Help apps that refuse to run on 8.1 | 💡 Idea |
@@ -59,7 +59,7 @@ This is an independent fan project. It is not affiliated with, endorsed by or sp
 
 ## Data sources
 
-The ReTiled server (`server/ReTiledServer`) brings the built-in Weather app back to life with free and open data. Thanks to:
+The ReTiled server (`server/ReTiledServer`) brings the built-in Weather and News apps back to life with free and open data. Thanks to:
 
 | Source | Used for | License / terms |
 |---|---|---|
@@ -71,6 +71,14 @@ The ReTiled server (`server/ReTiledServer`) brings the built-in Weather app back
 We acknowledge the use of imagery provided by services from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS).
 
 Radar images come from NOAA but are processed by ReTiled (resized and re-encoded). They are not an official NOAA or NWS product and must not be used for safety decisions.
+
+**News:** headlines come from the public RSS feeds of each publisher, listed per country in [`server/ReTiledServer/news-sources.json`](server/ReTiledServer/news-sources.json) (for example Le Monde, 20 Minutes, France 24, Blog du Modérateur, Numerama, Frandroid, NPR, The Verge and BBC News). ReTiled only shows what the feed already provides — the title, a short summary, the date and the feed's own picture, loaded directly from the publisher's website — and always links to the original article. Full articles are never copied. All content and trademarks belong to their respective publishers.
+
+**Known limitations (News)**, to be fixed in a later update:
+
+- The **Video** section is empty for now: the original MSN videos are gone, and there is no free video source that can be played inside the app yet.
+- **20 Minutes** works on the home page, but its page in **Sources** cannot load, because the app reads this feed directly and the publisher refuses Windows 8.1's older connection.
+- Search only looks through the articles already loaded from the RSS feeds, not the whole web. Search suggestions still come from Bing.
 
 The weather background photos have their own credits in [`server/ReTiledServer/Backgrounds/CREDITS.md`](server/ReTiledServer/Backgrounds/CREDITS.md).
 

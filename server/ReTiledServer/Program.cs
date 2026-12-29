@@ -40,10 +40,19 @@ app.MapMethods("/selfupdate/wuident.cab", new[] { "GET", "HEAD" }, () =>
     return Results.File(Path.Combine(Directory.GetCurrentDirectory(), "wuident.cab"), "application/vnd.ms-cab-compressed");
 });
 
-// Meteo : etape 1, l'app demande un jeton d'identite (AIS)
+// Apps Bing : etape 1, l'app demande un jeton d'identite (AIS)
 app.MapGet("/dataaccessor/ais", (HttpContext ctx) =>
 {
-    Console.WriteLine(">>> Meteo demande son jeton AIS, on lui en donne un");
+    // Chaque app Bing a son propre numero (ApplicationId) dans l'en-tete : on l'affiche pour savoir qui demande
+    string jetonApp = ctx.Request.Headers["X-AIS-AuthToken"].ToString();
+    var trouveId = System.Text.RegularExpressions.Regex.Match(jetonApp, "ApplicationId=([0-9a-fA-F-]+)");
+    string idApp = trouveId.Success ? trouveId.Groups[1].Value : "?";
+    string nomApp = idApp switch
+    {
+        "88dc96fe-550d-4785-b684-0154523c9daa" => "Meteo",
+        _ => "app inconnue"
+    };
+    Console.WriteLine(">>> Jeton AIS demande par " + nomApp + " (ApplicationId " + idApp + "), on lui en donne un");
     ctx.Response.Headers["X-AIS-AuthToken"] = "aistoken ReTiled";
     ctx.Response.Headers["X-AIS-AuthToken-Expires"] = DateTime.UtcNow.AddDays(30).ToString("o");
     return Results.Ok();
@@ -449,6 +458,8 @@ app.MapGet("/retiled/copyright", () =>
 // La liste des stations vient d'OpenStreetMap (service Overpass, "(c) les contributeurs d'OpenStreetMap", licence ODbL).
 // On garde en memoire les stations deja trouvees, pour les pages de detail.
 var stationsSki = new System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject>();
+// Recherches de pays en cours : si deux demandes arrivent pour la meme station, la 2e attend la 1re au lieu de redemander
+var paysEnCours = new System.Collections.Concurrent.ConcurrentDictionary<string, Task<string>>();
 
 // Une seule demande a la fois a Overpass (OpenStreetMap), et jusqu'a 3 essais si le serveur dit "trop vite" (429)
 var fileOverpass = new SemaphoreSlim(1, 1);
@@ -719,7 +730,15 @@ app.MapGet("/SkiBeachService.svc/ECVResortsWeather", (HttpRequest req) =>
 // Retrouve une station par son identifiant (memoire du serveur, sinon on redemande a OpenStreetMap)
 // Pays d'une station (code ISO a 2 lettres), demande une seule fois a OpenStreetMap puis garde en memoire.
 // L'app en a besoin pour le titre de la page : sans pays, elle affiche "Nom, , ".
-async Task<string> PaysDeLaStation(JsonObject s)
+Task<string> PaysDeLaStation(JsonObject s)
+{
+    if (s["pays"] is JsonNode deja) return Task.FromResult((string)deja!);
+    string id = (string)s["id"]!;
+    var tache = paysEnCours.GetOrAdd(id, _ => ChercherPaysDeLaStation(s));
+    tache.ContinueWith(_ => paysEnCours.TryRemove(id, out Task<string>? _));
+    return tache;
+}
+async Task<string> ChercherPaysDeLaStation(JsonObject s)
 {
     if (s["pays"] is JsonNode deja) return (string)deja!;
     string cc = "";
@@ -1242,6 +1261,460 @@ app.MapGet("/SkiBeachService.svc/SkiPlacesTile", async (HttpRequest req) =>
     };
     return Results.Text(tuile.ToJsonString(), "application/json");
 });
+
+// ===================== ACTUALITE (app Bing News) =====================
+// Les articles viennent de flux RSS publics, choisis par marche (pays) dans news-sources.json.
+// On n'envoie que le titre, un court resume, la source, la date et la photo du flux (chargee depuis le site du journal).
+// L'article complet n'est jamais copie : un clic ouvre une page avec le resume et le lien vers le journal.
+
+var fluxEnMemoire = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, List<JsonObject> articles)>();
+var unesEnMemoire = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, JsonObject une)>();
+var articlesActu = new System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject>(); // id -> article (pour la page article)
+
+// Les rubriques d'un marche : celles du fichier, sinon celles de "default"
+JsonArray RubriquesDuMarche(string marche)
+{
+    var tout = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "news-sources.json")))!;
+    return (tout[marche.ToUpper()] ?? tout["default"])!.AsArray();
+}
+
+// La une s'appelle "topStories" pour l'app, sauf aux Etats-Unis ou elle s'appelle "rt_US"
+string CleDeLaUne(string marche) => marche.ToUpper() == "EN-US" ? "rt_US" : "topStories";
+
+// Date au format de l'app (BDI = nombre de 100 nanosecondes depuis 1601, en UTC)
+JsonObject DateBdi(DateTime utc) => new JsonObject { ["utctime"] = utc.ToFileTimeUtc() };
+
+// Enleve les balises HTML et raccourcit un texte
+string TexteSimple(string? html, int max)
+{
+    if (string.IsNullOrWhiteSpace(html)) return "";
+    string t = System.Text.RegularExpressions.Regex.Replace(html, "<[^>]+>", " ");
+    t = System.Net.WebUtility.HtmlDecode(t);
+    t = System.Text.RegularExpressions.Regex.Replace(t, @"\s+", " ").Trim();
+    if (t.Length > max) t = t.Substring(0, max).TrimEnd() + "…";
+    return t;
+}
+
+// Client HTTP des flux : il essaie d'abord l'IPv4. Sur certaines connexions, l'IPv6 est annonce mais ne marche pas :
+// le programme attend alors une reponse qui ne vient jamais (delai depasse), alors que l'IPv4 repondrait tout de suite.
+var clientFlux = new HttpClient(new SocketsHttpHandler
+{
+    ConnectTimeout = TimeSpan.FromSeconds(5),
+    ConnectCallback = async (contexte, annulation) =>
+    {
+        var adresses = await System.Net.Dns.GetHostAddressesAsync(contexte.DnsEndPoint.Host, annulation);
+        Exception? derniere = null;
+        foreach (var ip in adresses.OrderBy(x => x.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 0 : 1))
+        {
+            var prise = new System.Net.Sockets.Socket(ip.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                using var delai = CancellationTokenSource.CreateLinkedTokenSource(annulation);
+                delai.CancelAfter(TimeSpan.FromSeconds(4));
+                await prise.ConnectAsync(ip, contexte.DnsEndPoint.Port, delai.Token);
+                return new System.Net.Sockets.NetworkStream(prise, ownsSocket: true);
+            }
+            catch (Exception ex) { prise.Dispose(); derniere = ex; }
+        }
+        throw derniere ?? new Exception("aucune adresse pour " + contexte.DnsEndPoint.Host);
+    }
+}) { Timeout = TimeSpan.FromSeconds(15) };
+clientFlux.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+
+// Lit un flux RSS 2.0 ou Atom (garde 15 min en memoire)
+async Task<List<JsonObject>> LireFlux(string url)
+{
+    if (fluxEnMemoire.TryGetValue(url, out var c) && DateTime.UtcNow - c.quand < TimeSpan.FromMinutes(15)) return c.articles;
+    var articles = new List<JsonObject>();
+    try
+    {
+        string texte = await clientFlux.GetStringAsync(url);
+        var doc = System.Xml.Linq.XDocument.Parse(texte);
+        System.Xml.Linq.XNamespace media = "http://search.yahoo.com/mrss/", atom = "http://www.w3.org/2005/Atom";
+        var racine = doc.Root!;
+        bool estAtom = racine.Name.LocalName == "feed";
+        string nomSource = (estAtom ? (string?)racine.Element(atom + "title") : (string?)racine.Element("channel")?.Element("title")) ?? new Uri(url).Host;
+        nomSource = TexteSimple(nomSource, 60);
+        // Le titre du flux est souvent long ("Societe : Toute l'actualite sur Le Monde.fr.") :
+        // on prefere le nom court du journal donne dans news-sources.json ("_names"), d'apres l'adresse du site
+        string hote = new Uri(url).Host.ToLower();
+        var noms = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "news-sources.json")))!["_names"]?.AsObject();
+        if (noms != null)
+            foreach (var (domaine, nom) in noms)
+                if (hote == domaine || hote.EndsWith("." + domaine)) { nomSource = (string)nom!; break; }
+        var elements = estAtom ? racine.Elements(atom + "entry") : racine.Element("channel")!.Elements("item");
+        foreach (var e in elements.Take(30))
+        {
+            string titre = TexteSimple(estAtom ? (string?)e.Element(atom + "title") : (string?)e.Element("title"), 200);
+            string lien = estAtom
+                ? (string?)(e.Elements(atom + "link").FirstOrDefault(l => (string?)l.Attribute("rel") is null or "alternate")?.Attribute("href")) ?? ""
+                : ((string?)e.Element("link") ?? "").Trim();
+            if (titre == "" || !lien.StartsWith("http")) continue;
+            string resumeHtml = (estAtom ? (string?)e.Element(atom + "summary") ?? (string?)e.Element(atom + "content") : (string?)e.Element("description")) ?? "";
+            string resume = TexteSimple(resumeHtml, 300);
+            string dateTexte = (estAtom ? (string?)e.Element(atom + "updated") ?? (string?)e.Element(atom + "published") : (string?)e.Element("pubDate")) ?? "";
+            DateTime date = DateTimeOffset.TryParse(dateTexte, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var d) ? d.UtcDateTime : DateTime.UtcNow;
+            if (date > DateTime.UtcNow) date = DateTime.UtcNow;
+            // La photo : <enclosure type="image/...">, <media:content>, <media:thumbnail>, ou la 1re <img> du resume
+            string? image = e.Elements("enclosure").FirstOrDefault(x => ((string?)x.Attribute("type") ?? "").StartsWith("image"))?.Attribute("url")?.Value
+                ?? e.Descendants(media + "content").FirstOrDefault(x => ((string?)x.Attribute("medium") ?? "image") == "image" && !((string?)x.Attribute("type") ?? "image/").StartsWith("video"))?.Attribute("url")?.Value
+                ?? e.Descendants(media + "thumbnail").FirstOrDefault()?.Attribute("url")?.Value;
+            if (image == null)
+            {
+                // Sinon, la 1re <img> du resume ou du contenu complet (<content:encoded>, utilise par les sites WordPress)
+                System.Xml.Linq.XNamespace contenu = "http://purl.org/rss/1.0/modules/content/";
+                string html = resumeHtml + " " + ((string?)e.Element(contenu + "encoded") ?? "");
+                var img = System.Text.RegularExpressions.Regex.Match(html, "<img[^>]+src=[\"']([^\"']+)[\"']");
+                if (img.Success) image = System.Net.WebUtility.HtmlDecode(img.Groups[1].Value);
+            }
+            if (image != null && image.StartsWith("//")) image = "https:" + image;
+            if (image != null && !image.StartsWith("http")) image = null;
+            string id = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.UTF8.GetBytes(lien))).Substring(0, 16).ToLower();
+            var article = new JsonObject
+            {
+                ["id"] = id, ["titre"] = titre, ["resume"] = resume, ["lien"] = lien, ["source"] = nomSource,
+                ["favicon"] = "https://" + new Uri(lien).Host + "/favicon.ico", ["image"] = image, ["date"] = date.ToString("o")
+            };
+            articlesActu[id] = article;
+            articles.Add(article);
+        }
+        Console.WriteLine(">>> Flux " + url + " : " + articles.Count + " articles, " + articles.Count(a => a["image"] != null) + " avec photo");
+    }
+    catch (Exception ex) { Console.WriteLine(">>> Flux " + url + " illisible : " + ex.Message); }
+    if (articles.Count > 0) fluxEnMemoire[url] = (DateTime.UtcNow, articles);
+    return articles;
+}
+
+// Un article au format "entity" du CMS de l'app
+JsonObject EntiteActu(JsonObject a, string marche, bool commeUne)
+{
+    DateTime date = DateTime.Parse((string)a["date"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+    var entite = new JsonObject
+    {
+        ["content"] = new JsonObject
+        {
+            ["headline"] = (string)a["titre"]!, ["abstract"] = (string)a["resume"]!,
+            ["source"] = new JsonObject { ["name"] = (string)a["source"]!, ["favicon"] = (string)a["favicon"]! },
+            ["publicationDate"] = new JsonObject { ["published"] = DateBdi(date), ["updated"] = DateBdi(date) }
+        },
+        ["destination"] = "application/view?entitytype=article&pageid=" + (string)a["id"]! + "&contentid=" + (string)a["id"]! + "&market=" + marche.ToLower(),
+        ["lastModified"] = DateBdi(date)
+    };
+    string? image = (string?)a["image"];
+    if (image != null)
+    {
+        // On ne connait pas la vraie taille de la photo : on annonce du 16/9, l'app recadre
+        var images = new JsonArray
+        {
+            new JsonObject { ["name"] = "original", ["url"] = image, ["width"] = 1280, ["height"] = 720 },
+            new JsonObject { ["name"] = "lowRes", ["url"] = image, ["width"] = 640, ["height"] = 360 }
+        };
+        var bloc = new JsonObject { ["attribution"] = (string)a["source"]!, ["altText"] = (string)a["titre"]!, ["images"] = images };
+        if (commeUne)
+        {
+            entite["entityType"] = "Hero";
+            entite["heroImage"] = new JsonObject { ["anchorPoint"] = "Center", ["image"] = bloc };
+        }
+        else entite["image"] = bloc;
+    }
+    return entite;
+}
+
+// Toute la une d'un marche (today.js) : le grand article, puis une liste par rubrique (garde 15 min)
+async Task<JsonObject> UneDuMarche(string marche)
+{
+    marche = marche.ToUpper();
+    if (unesEnMemoire.TryGetValue(marche, out var c) && DateTime.UtcNow - c.quand < TimeSpan.FromMinutes(15)) return c.une;
+    var rubriques = RubriquesDuMarche(marche);
+    var clusters = new JsonArray();
+    var dejaVus = new HashSet<string>();
+    JsonObject? grandArticle = null;
+    // Tous les flux de toutes les rubriques sont lus EN MEME TEMPS (sinon l'app attend trop longtemps)
+    var tousLesFlux = rubriques.SelectMany(rb => rb!["feeds"]!.AsArray().Select(f => (string)f!)).Distinct().ToList();
+    var lus = (await Task.WhenAll(tousLesFlux.Select(LireFlux))).Select((liste, i) => (url: tousLesFlux[i], liste)).ToDictionary(x => x.url, x => x.liste);
+    for (int r = 0; r < rubriques.Count; r++)
+    {
+        var rubrique = rubriques[r]!;
+        // Les flux de la rubrique, melanges du plus recent au plus ancien
+        var listes = rubrique["feeds"]!.AsArray().Select(f => lus[(string)f!]);
+        var articles = listes.SelectMany(l => l).Where(a => dejaVus.Add((string)a["id"]!))
+                             .OrderByDescending(a => (string)a["date"]!).Take(12).ToList();
+        if (articles.Count == 0) continue;
+        if (r == 0)
+        {
+            // Le grand article (hero) = le plus recent de la une qui a une photo
+            grandArticle = articles.FirstOrDefault(a => a["image"] != null) ?? articles[0];
+            articles.Remove(grandArticle);
+            clusters.Add(new JsonObject
+            {
+                ["type"] = "EntityList", ["lastModified"] = DateBdi(DateTime.UtcNow),
+                ["entityList"] = new JsonObject { ["type"] = "EntityList", ["collectionId"] = "hero", ["entities"] = new JsonArray { EntiteActu(grandArticle, marche, true) } }
+            });
+        }
+        var entites = new JsonArray();
+        foreach (var a in articles) entites.Add(EntiteActu(a, marche, false));
+        clusters.Add(new JsonObject
+        {
+            ["type"] = "EntityList", ["lastModified"] = DateBdi(DateTime.UtcNow),
+            ["entityList"] = new JsonObject
+            {
+                ["type"] = "EntityList", ["collectionId"] = r == 0 ? CleDeLaUne(marche) : (string)rubrique["id"]!,
+                ["categoryName"] = (string)rubrique["title"]!, ["entities"] = entites
+            }
+        });
+    }
+    var une = new JsonObject { ["clusters"] = clusters };
+    if (clusters.Count > 0) unesEnMemoire[marche] = (DateTime.UtcNow, une);
+    Console.WriteLine(">>> Une " + marche + " : " + clusters.Count + " groupes d'articles");
+    return une;
+}
+
+// TEMPORAIRE (debogage) : on attend 20 s avant d'envoyer la une, le temps d'attacher VS 2015 a l'app. Remettre a false apres.
+bool attendrePourDeboguer = false;
+
+// La une (today.js et sa version courte todaymin.js)
+app.MapGet("/cg/v7/{marche}/news/today.js", async (string marche) =>
+{
+    if (attendrePourDeboguer)
+    {
+        Console.WriteLine(">>> DEBOGAGE : la une part dans 20 secondes, attache VS 2015 maintenant !");
+        await Task.Delay(20000);
+    }
+    return Results.Text((await UneDuMarche(marche)).ToJsonString(), "application/json");
+});
+app.MapGet("/cg/v7/{marche}/news/todaymin.js", async (string marche) =>
+    Results.Text((await UneDuMarche(marche)).ToJsonString(), "application/json"));
+
+// L'ordre des groupes sur la page d'accueil de l'app
+app.MapGet("/appexnews/bingdaily/v1/{marche}/clusterDefinitions.json", (string marche) =>
+{
+    marche = marche.ToUpper();
+    var rubriques = RubriquesDuMarche(marche);
+    var definitions = new JsonArray
+    {
+        new JsonObject
+        {
+            ["server"] = true, ["pinned"] = true, ["title"] = "_TopStory_", ["guid"] = "hero", ["clusterType"] = "NewsApp.Controls.HeroControl",
+            ["providerConfiguration"] = new JsonObject { ["providerType"] = "NewsApp.DataProviders.CMS.DataProvider", ["categoryKey"] = "hero", ["strategy"] = "hero", ["market"] = marche }
+        }
+    };
+    for (int r = 1; r < rubriques.Count; r++) // la 1re rubrique est deja affichee avec le grand article
+    {
+        definitions.Add(new JsonObject
+        {
+            ["server"] = true, ["title"] = (string)rubriques[r]!["title"]!, ["guid"] = (string)rubriques[r]!["id"]!,
+            ["clusterType"] = "NewsApp.Controls.CategoryControl",
+            ["providerConfiguration"] = new JsonObject { ["providerType"] = "NewsApp.DataProviders.CMS.DataProvider", ["categoryKey"] = (string)rubriques[r]!["id"]!, ["market"] = marche }
+        });
+    }
+    Console.WriteLine(">>> Groupes de la page d'accueil Actualite (" + marche + ") : " + definitions.Count);
+    return Results.Text(new JsonObject { ["version"] = "1", ["editorialMarket"] = marche, ["clustersDefinition"] = definitions }.ToJsonString(), "application/json");
+});
+
+// Les journaux partenaires (pages speciales de l'epoque) : aucun.
+// L'app lit "navbaritems" (barre de navigation du haut) ET "sources" : les deux doivent exister, meme vides.
+const string partenairesVides = "{\"sources\":[],\"navbaritems\":[]}";
+app.MapGet("/pd/v5/{marche}/news/partner.js", async () =>
+{
+    if (attendrePourDeboguer)
+    {
+        Console.WriteLine(">>> DEBOGAGE : partner.js part dans 20 secondes, attache VS 2015 maintenant !");
+        await Task.Delay(20000);
+    }
+    return Results.Text(partenairesVides, "application/json");
+});
+app.MapGet("/pd/v2/{marche}/news/{fichier}", () => Results.Text(partenairesVides, "application/json"));
+
+// Vignette dynamique de l'app : Today.xml, puis today/2.xml, 3.xml, 4.xml (un article a la une par vignette)
+async Task<IResult> VignetteActu(string marche, int numero)
+{
+    var une = await UneDuMarche(marche);
+    var articles = new List<JsonObject>();
+    foreach (var cl in une["clusters"]!.AsArray())
+        foreach (var en in cl!["entityList"]!["entities"]!.AsArray()) articles.Add((JsonObject)en!);
+    if (articles.Count == 0) return Results.Text("<tile><visual version=\"2\"></visual></tile>", "application/xml");
+    var e = articles[Math.Min(numero - 1, articles.Count - 1)];
+    string titre = System.Security.SecurityElement.Escape((string)e["content"]!["headline"]!) ?? "";
+    string source = System.Security.SecurityElement.Escape((string)e["content"]!["source"]!["name"]!) ?? "";
+    string? image = (string?)(e["heroImage"]?["image"]?["images"]?[0]?["url"] ?? e["image"]?["images"]?[0]?["url"]);
+    string img = image != null ? System.Security.SecurityElement.Escape(image)! : "";
+    string xml = image != null
+        ? "<tile><visual version=\"2\" branding=\"name\">"
+          + "<binding template=\"TileSquare150x150PeekImageAndText04\" fallback=\"TileSquarePeekImageAndText04\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+          + "<binding template=\"TileWide310x150ImageAndText01\" fallback=\"TileWideImageAndText01\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+          + "<binding template=\"TileSquare310x310ImageAndText01\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+          + "</visual></tile>"
+        : "<tile><visual version=\"2\" branding=\"name\">"
+          + "<binding template=\"TileSquare150x150Text04\" fallback=\"TileSquareText04\"><text id=\"1\">" + titre + "</text></binding>"
+          + "<binding template=\"TileWide310x150Text09\" fallback=\"TileWideText09\"><text id=\"1\">" + source + "</text><text id=\"2\">" + titre + "</text></binding>"
+          + "<binding template=\"TileSquare310x310TextList02\"><text id=\"1\">" + titre + "</text></binding>"
+          + "</visual></tile>";
+    Console.WriteLine(">>> Vignette Actualite " + numero + " : " + (string)e["content"]!["headline"]!);
+    return Results.Text(xml, "application/xml");
+}
+app.MapGet("/cgtile/v1/{marche}/News/Today.xml", async (string marche) => await VignetteActu(marche, 1));
+app.MapGet("/cgtile/v1/{marche}/News/today/{numero:int}.xml", async (string marche, int numero) => await VignetteActu(marche, numero));
+// Page d'un article (clic sur une actualite) : titre, photo, resume du flux et lien vers le journal.
+// Format "Bedrock" devine a partir du modele de l'app (AppEx.Common.ArticleReader.Model : Article, Title, blocs) :
+// on ne recopie JAMAIS l'article entier, seulement ce que le flux RSS donne deja.
+IResult PageArticle(string marche, string id)
+{
+    id = id.EndsWith(".js") ? id[..^3] : id;
+    Console.WriteLine(">>> Page article demandee : " + id + " (" + marche + ")");
+    if (!articlesActu.TryGetValue(id, out var a)) return Results.NotFound();
+    bool fr = marche.ToLower().StartsWith("fr");
+    DateTime date = DateTime.Parse((string)a["date"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToLocalTime();
+    string source = (string)a["source"]!, lien = (string)a["lien"]!;
+    string Html(string s) => System.Net.WebUtility.HtmlEncode(s);
+    string corps = "<p>" + Html((string)a["resume"]!) + "</p>"
+        + "<p><a href=\"" + Html(lien) + "\">" + Html(fr ? "Lire l'article complet sur " + source : "Read the full story on " + source) + "</a></p>";
+    var titre = new JsonObject
+    {
+        ["headline"] = (string)a["titre"]!, ["kicker"] = "", ["byline"] = source, ["author"] = source,
+        ["date"] = date.ToString(fr ? "d MMMM yyyy, HH:mm" : "MMMM d, yyyy h:mm tt", new CultureInfo(fr ? "fr-FR" : "en-US")),
+        ["style"] = 1, ["pgCode"] = "", ["allowAds"] = false,
+        ["publisher"] = new JsonObject
+        {
+            ["name"] = source,
+            ["favicon"] = new JsonObject { ["name"] = source, ["url"] = (string)a["favicon"]!, ["width"] = 16, ["height"] = 16 }
+        }
+    };
+    string? image = (string?)a["image"];
+    if (image != null)
+    {
+        titre["style"] = 2;
+        titre["titleImage"] = new JsonObject
+        {
+            ["type"] = "TitleImage", ["locationHint"] = "", ["sizeHint"] = 2,
+            ["image"] = new JsonObject
+            {
+                ["attribution"] = source, ["caption"] = "", ["altText"] = (string)a["titre"]!,
+                ["images"] = new JsonArray { new JsonObject { ["name"] = "original", ["url"] = image, ["width"] = 1280, ["height"] = 720 } }
+            }
+        };
+    }
+    var article = new JsonObject
+    {
+        ["title"] = titre,
+        ["blocks"] = new JsonArray { new JsonObject { ["type"] = "Content", ["attributes"] = new JsonObject { ["content"] = corps } } },
+        ["metadata"] = new JsonObject { ["articleId"] = id, ["webUrl"] = lien, ["sharingUrl"] = lien, ["headline"] = (string)a["titre"]! }
+    };
+    return Results.Text(article.ToJsonString(), "application/json");
+}
+// L'app demande /article/v4/<marche>/news/<pageid>/<contentid>.js (les deux numeros sont les memes chez nous)
+app.MapGet("/article/v4/{marche}/news/{page}/{id}", (string marche, string page, string id) => PageArticle(marche, id));
+app.MapGet("/article/v4/{marche}/news/{id}", (string marche, string id) => PageArticle(marche, id));
+app.MapGet("/article/v4/v2/{marche}/news/{page}/{id}", (string marche, string page, string id) => PageArticle(marche, id));
+
+// Recherche dans Actualite : appex.bing.com/news?a=NewsArticlesByTopic_2.1&q=<mots>&q2=<debut>&q3=<nombre>&setmkt=FR-FR
+// On cherche dans les articles des flux RSS du marche (titre + resume), et on repond au format "BDI" de Bing
+// (modele trouve dans AppEx.Common.NewsBdiTransformer.winmd : BdiGeneric_BingResponse_1_0 > Responses > ResultSet).
+app.MapGet("/news", async (HttpRequest req) =>
+{
+    string a = req.Query["a"].ToString();
+    string q = req.Query["q"].ToString().Trim();
+    string marche = req.Query["setmkt"].ToString();
+    if (marche == "") marche = "FR-FR";
+    int.TryParse(req.Query["q2"].ToString(), out int debut);
+    if (!int.TryParse(req.Query["q3"].ToString(), out int nombre) || nombre <= 0) nombre = 20;
+    Console.WriteLine(">>> Recherche Actualite (" + a + ") : \"" + q + "\" a partir de " + debut);
+
+    // On s'assure que les flux du marche sont lus (la une les charge tous)
+    await UneDuMarche(marche);
+    var fluxDuMarche = RubriquesDuMarche(marche).SelectMany(r => r!["feeds"]!.AsArray().Select(f => (string)f!)).ToHashSet();
+
+    // Comparaison sans accents ni majuscules ("cinema" trouve "Cinéma")
+    string Simple(string s) => new string(s.Normalize(System.Text.NormalizationForm.FormD)
+        .Where(c => CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark).ToArray()).ToLowerInvariant();
+    var mots = Simple(q).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    var trouvesTous = fluxEnMemoire.Where(f => fluxDuMarche.Contains(f.Key)).SelectMany(f => f.Value.articles)
+        .GroupBy(x => (string)x["id"]!).Select(g => g.First())
+        .Select(x => { string t = Simple((string)x["titre"]! + " " + (string)x["resume"]!); return (x, n: mots.Count(m => t.Contains(m))); })
+        .Where(r => r.n > 0).ToList();
+    // D'abord les articles qui contiennent TOUS les mots ; s'il n'y en a pas, ceux qui en contiennent le plus
+    // (un sujet comme "ukraine russie 700 prisonniers" trouve alors quand meme les articles sur l'Ukraine)
+    int meilleur = trouvesTous.Count > 0 ? trouvesTous.Max(r => r.n) : 0;
+    var trouves = trouvesTous.Where(r => r.n == mots.Length || (meilleur < mots.Length && r.n >= Math.Max(1, meilleur - 1)))
+        .OrderByDescending(r => r.n).ThenByDescending(r => (string)r.x["date"]!).Select(r => r.x).ToList();
+
+    var resultats = new JsonArray();
+    foreach (var x in trouves.Skip(debut).Take(nombre))
+    {
+        DateTime date = DateTime.Parse((string)x["date"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+        var article = new JsonObject
+        {
+            ["Title"] = (string)x["titre"]!, ["Url"] = new JsonObject { ["K"] = 1, ["Url"] = (string)x["lien"]! },
+            ["Source"] = (string)x["source"]!, ["Snippet"] = (string)x["resume"]!,
+            ["PublishTime"] = new JsonObject { ["UTCTime"] = date.ToFileTimeUtc(), ["UTCOffset"] = 0 }
+        };
+        string? image = (string?)x["image"];
+        // L'app ajoute "&sz=400x225" au bout de l'adresse de la photo (format "{0}&sz={1}x{2}" vu dans le .winmd) :
+        // si l'adresse n'a pas deja de "?", ca la casse ("photo.jpg&sz=..."). On ajoute donc un "?" inoffensif.
+        if (image != null && !image.Contains('?')) image += "?retiled=1";
+        if (image != null)
+            article["Image"] = new JsonObject
+            {
+                ["ImageLink"] = new JsonObject { ["K"] = 1, ["Url"] = image },
+                ["Thumbnail"] = new JsonObject { ["Url"] = new JsonObject { ["K"] = 1, ["Url"] = image }, ["Width"] = 400, ["Height"] = 225 }
+            };
+        resultats.Add(new JsonObject { ["Type"] = "Article", ["Article"] = article });
+    }
+    Console.WriteLine(">>> " + trouves.Count + " articles trouves, " + resultats.Count + " envoyes");
+    var reponse = new JsonObject
+    {
+        ["BdiGeneric_BingResponse_1_0"] = new JsonObject
+        {
+            ["AppNS"] = "News",
+            ["Responses"] = new JsonArray
+            {
+                new JsonObject { ["ResultSet"] = new JsonArray { new JsonObject { ["moduleName"] = "Main", ["Results"] = resultats } } }
+            }
+        }
+    };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+
+// Page "Sources" (parcourir nos sources) : la liste des journaux de news-sources.json, pour pouvoir les suivre.
+// L'app lit ensuite elle-meme leurs flux RSS (rss_urls / rss_names, separes par des virgules).
+// Etape 1 : Sources.js donne l'adresse de la liste ; etape 2 : la liste (colonnes + lignes, format "Columns/Topics").
+app.MapGet("/ecc/v1/{marche}/News/Sources.js", (string marche, HttpRequest req) =>
+    Results.Text(new JsonObject { ["urls"] = new JsonArray { new JsonObject { ["Path"] = "http://" + req.Host + "/retiled/news/sources/" + marche.ToUpper() + ".js" } } }.ToJsonString(), "application/json"));
+
+app.MapGet("/retiled/news/sources/{fichier}", (string fichier) =>
+{
+    string marche = fichier.EndsWith(".js") ? fichier[..^3] : fichier;
+    var tout = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "news-sources.json")))!;
+    var noms = tout["_names"]?.AsObject();
+    // On regroupe les flux par journal (d'apres l'adresse du site)
+    var journaux = new Dictionary<string, (string nom, List<string> flux, List<string> rubriques)>();
+    foreach (var rubrique in RubriquesDuMarche(marche))
+        foreach (var f in rubrique!["feeds"]!.AsArray())
+        {
+            string url = (string)f!, hote = new Uri(url).Host.ToLower();
+            string domaine = hote.StartsWith("www.") ? hote[4..] : hote, nom = domaine;
+            if (noms != null) foreach (var (d, n) in noms) if (hote == d || hote.EndsWith("." + d)) { nom = (string)n!; domaine = d; break; }
+            if (!journaux.ContainsKey(domaine)) journaux[domaine] = (nom, new List<string>(), new List<string>());
+            journaux[domaine].flux.Add(url);
+            journaux[domaine].rubriques.Add(((string)rubrique["title"]!).Replace(",", " "));
+        }
+    string[] colonnes = { "topicname", "rb_hash", "alphaorder", "displayname", "sourcedescription", "newscategory", "rss_names", "rss_urls", "win8_image" };
+    var lignes = new JsonArray();
+    foreach (var (domaine, j) in journaux.OrderBy(x => x.Value.nom))
+        lignes.Add(new JsonArray(
+            domaine, "retiled_" + domaine.Replace('.', '_'), j.nom.ToLower(), j.nom, string.Join(", ", j.rubriques.Distinct()), "",
+            string.Join(",", j.rubriques), string.Join(",", j.flux), "https://" + (domaine.Contains('.') ? "www." + domaine : domaine) + "/favicon.ico"));
+    var reponse = new JsonObject
+    {
+        ["Columns"] = new JsonArray(colonnes.Select((c, i) => (JsonNode)new JsonObject { ["ID"] = c, ["Position"] = i }).ToArray()),
+        ["Filters"] = new JsonArray { new JsonObject { ["Items"] = new JsonArray() } },
+        ["Topics"] = lignes,
+        ["Image"] = new JsonObject { ["Path"] = "{0}" }
+    };
+    Console.WriteLine(">>> Sources Actualite (" + marche + ") : " + lignes.Count + " journaux");
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+
+// ===================== FIN ACTUALITE =====================
 
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
 byte[] tuileVide = Png(256, 256, new byte[256 * 256 * 4]);

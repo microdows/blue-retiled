@@ -1,0 +1,164 @@
+{
+  "_comment": "Sources RSS de l'app Actualite, par marche (langue-pays). La 1re rubrique de chaque marche = la une. 'default' sert pour les marches absents.",
+  "_names": {
+    "lemonde.fr": "Le Monde",
+    "20minutes.fr": "20 Minutes",
+    "france24.com": "France 24",
+    "numerama.com": "Numerama",
+    "frandroid.com": "Frandroid",
+    "npr.org": "NPR",
+    "theverge.com": "The Verge",
+    "bbc.co.uk": "BBC News",
+    "bbci.co.uk": "BBC News",
+    "bbc.com": "BBC News",
+    "blogdumoderateur.com": "Blog du Modérateur"
+  },
+  "FR-FR": [
+    {
+      "id": "une",
+      "title": "À la une",
+      "feeds": [
+        "https://www.20minutes.fr/feeds/rss-une.xml",
+        "https://www.lemonde.fr/rss/une.xml"
+      ]
+    },
+    {
+      "id": "france",
+      "title": "France",
+      "feeds": [
+        "https://www.lemonde.fr/societe/rss_full.xml"
+      ]
+    },
+    {
+      "id": "monde",
+      "title": "Monde",
+      "feeds": [
+        "https://www.france24.com/fr/rss",
+        "https://www.lemonde.fr/international/rss_full.xml"
+      ]
+    },
+    {
+      "id": "economie",
+      "title": "Économie",
+      "feeds": [
+        "https://www.20minutes.fr/feeds/rss-economie.xml",
+        "https://www.lemonde.fr/economie/rss_full.xml"
+      ]
+    },
+    {
+      "id": "tech",
+      "title": "Tech",
+      "feeds": [
+        "https://www.blogdumoderateur.com/tech/feed/",
+        "https://www.numerama.com/feed/",
+        "https://www.frandroid.com/feed"
+      ]
+    },
+    {
+      "id": "sport",
+      "title": "Sport",
+      "feeds": [
+        "https://www.20minutes.fr/feeds/rss-sport.xml",
+        "https://www.lemonde.fr/sport/rss_full.xml"
+      ]
+    },
+    {
+      "id": "culture",
+      "title": "Culture",
+      "feeds": [
+        "https://www.20minutes.fr/feeds/rss-culture.xml",
+        "https://www.lemonde.fr/culture/rss_full.xml"
+      ]
+    }
+  ],
+  "EN-US": [
+    {
+      "id": "top",
+      "title": "Top stories",
+      "feeds": [
+        "https://feeds.npr.org/1001/rss.xml"
+      ]
+    },
+    {
+      "id": "world",
+      "title": "World",
+      "feeds": [
+        "https://feeds.npr.org/1004/rss.xml"
+      ]
+    },
+    {
+      "id": "business",
+      "title": "Business",
+      "feeds": [
+        "https://feeds.npr.org/1006/rss.xml"
+      ]
+    },
+    {
+      "id": "tech",
+      "title": "Technology",
+      "feeds": [
+        "https://feeds.npr.org/1019/rss.xml",
+        "https://www.theverge.com/rss/index.xml"
+      ]
+    },
+    {
+      "id": "science",
+      "title": "Science",
+      "feeds": [
+        "https://feeds.npr.org/1007/rss.xml"
+      ]
+    },
+    {
+      "id": "sports",
+      "title": "Sports",
+      "feeds": [
+        "https://feeds.npr.org/1055/rss.xml"
+      ]
+    }
+  ],
+  "default": [
+    {
+      "id": "top",
+      "title": "Top stories",
+      "feeds": [
+        "https://feeds.bbci.co.uk/news/rss.xml"
+      ]
+    },
+    {
+      "id": "world",
+      "title": "World",
+      "feeds": [
+        "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "https://www.france24.com/en/rss"
+      ]
+    },
+    {
+      "id": "business",
+      "title": "Business",
+      "feeds": [
+        "https://feeds.bbci.co.uk/news/business/rss.xml"
+      ]
+    },
+    {
+      "id": "tech",
+      "title": "Technology",
+      "feeds": [
+        "https://feeds.bbci.co.uk/news/technology/rss.xml"
+      ]
+    },
+    {
+      "id": "science",
+      "title": "Science",
+      "feeds": [
+        "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml"
+      ]
+    },
+    {
+      "id": "sport",
+      "title": "Sport",
+      "feeds": [
+        "https://feeds.bbci.co.uk/sport/rss.xml"
+      ]
+    }
+  ]
+}
