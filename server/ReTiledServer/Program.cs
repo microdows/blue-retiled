@@ -294,8 +294,8 @@ var cartes = new System.Collections.Concurrent.ConcurrentDictionary<string, byte
 
 app.MapGet("/cartes/{nom}", (string nom) =>
 {
-    if (cartes.TryGetValue(Path.GetFileName(nom), out var png))
-        return Results.File(png, "image/png");
+    if (cartes.TryGetValue(Path.GetFileName(nom), out var image))
+        return Results.File(image, nom.EndsWith(".jpg") ? "image/jpeg" : "image/png");
     return Results.NotFound();
 });
 
@@ -442,6 +442,605 @@ app.MapGet("/retiled/copyright", () =>
         })
     };
     return Results.Text(copyright.ToJsonString(), "application/json");
+});
+
+// ===== Stations de ski =====
+// La liste des stations vient d'OpenStreetMap (service Overpass, "(c) les contributeurs d'OpenStreetMap", licence ODbL).
+// On garde en memoire les stations deja trouvees, pour les pages de detail.
+var stationsSki = new System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject>();
+
+// Cherche les stations les plus proches d'un point (on elargit le cercle tant qu'on n'en trouve pas assez)
+async Task<List<JsonObject>> StationsProches(double lat, double lon, int combien)
+{
+    var ci = CultureInfo.InvariantCulture;
+    using var http = new HttpClient();
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+    var trouvees = new List<JsonObject>();
+    foreach (int rayonKm in new[] { 150, 400, 800 })
+    {
+        string requete = "[out:json][timeout:25];(way[\"landuse\"=\"winter_sports\"][\"name\"](around:" + (rayonKm * 1000)
+            + "," + lat.ToString(ci) + "," + lon.ToString(ci) + ");relation[\"landuse\"=\"winter_sports\"][\"name\"](around:"
+            + (rayonKm * 1000) + "," + lat.ToString(ci) + "," + lon.ToString(ci) + "););out center tags;";
+        var corps = new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete });
+        var rep = await http.PostAsync("https://overpass-api.de/api/interpreter", corps);
+        if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>> Overpass a repondu " + (int)rep.StatusCode); break; }
+        JsonArray elements = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray();
+
+        trouvees.Clear();
+        var noms = new HashSet<string>();
+        foreach (var e in elements)
+        {
+            string nom = (string?)e!["tags"]?["name"] ?? "";
+            JsonNode? centre = e["center"];
+            if (nom == "" || centre == null || !noms.Add(nom)) continue; // une seule fois chaque nom
+            double la = (double)centre["lat"]!, lo = (double)centre["lon"]!;
+            string id = "osm" + ((string)e["type"]!)[0] + (long)e["id"]!; // ex : "osmw123456"
+            var station = new JsonObject
+            {
+                ["id"] = id, ["nom"] = nom, ["lat"] = Math.Round(la, 4), ["lon"] = Math.Round(lo, 4),
+                ["distance"] = DistanceKm(lat, lon, la, lo)
+            };
+            stationsSki[id] = station;
+            trouvees.Add(station);
+        }
+        if (trouvees.Count >= combien) break;
+    }
+    return trouvees.OrderBy(s => (double)s["distance"]!).Take(combien).ToList();
+}
+
+// Neige tombee ces dernieres 24 h (en cm), pour plusieurs stations d'un coup (Open-Meteo)
+async Task<List<double>> NeigeFraiche(List<JsonObject> stations)
+{
+    var ci = CultureInfo.InvariantCulture;
+    var resultat = new List<double>();
+    if (stations.Count == 0) return resultat;
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + string.Join(",", stations.Select(s => ((double)s["lat"]!).ToString(ci)))
+        + "&longitude=" + string.Join(",", stations.Select(s => ((double)s["lon"]!).ToString(ci)))
+        + "&hourly=snowfall&past_hours=24&forecast_hours=0&timezone=GMT";
+    using var http = new HttpClient();
+    JsonNode rep = JsonNode.Parse(await http.GetStringAsync(url))!;
+    var liste = rep is JsonArray tableau ? tableau.ToList() : new List<JsonNode?> { rep }; // 1 seul lieu = pas de tableau
+    foreach (var lieu in liste)
+    {
+        double total = 0;
+        foreach (var v in lieu!["hourly"]!["snowfall"]!.AsArray()) total += (double?)v ?? 0;
+        resultat.Add(total);
+    }
+    return resultat;
+}
+
+// Bloc "Stations a proximite" de l'accueil
+app.MapGet("/SkiBeachService.svc/NearbyResorts", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    double lat = double.Parse(req.Query["lat"].ToString(), ci);
+    double lon = double.Parse(req.Query["lon"].ToString(), ci);
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    Console.WriteLine(">>> Stations de ski proches de " + lat + ", " + lon);
+
+    var stations = await StationsProches(lat, lon, 8);
+    var neige = await NeigeFraiche(stations);
+    var resorts = new JsonArray();
+    for (int i = 0; i < stations.Count; i++)
+    {
+        double ns = fahrenheit ? neige[i] / 2.54 : neige[i]; // cm, ou pouces en mode F
+        resorts.Add(new JsonObject
+        {
+            ["id"] = (string)stations[i]["id"]!,
+            ["loc"] = new JsonObject
+            {
+                ["la"] = (double)stations[i]["lat"]!, ["lo"] = (double)stations[i]["lon"]!,
+                ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = "", ["cc"] = ""
+            },
+            ["ns"] = Math.Round(ns)
+        });
+    }
+    Console.WriteLine(">>> " + stations.Count + " stations trouvees");
+    return Results.Text(new JsonObject { ["resorts"] = resorts }.ToJsonString(), "application/json");
+});
+
+// Meteo + neige pour une liste de stations (Open-Meteo, par paquets de 100), gardee 30 minutes
+var meteoStations = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, JsonObject meteo)>();
+async Task MeteoDesStations(List<JsonObject> stations, bool fahrenheit, bool francais)
+{
+    var ci = CultureInfo.InvariantCulture;
+    var aFaire = stations.Where(s => !meteoStations.TryGetValue((string)s["id"]! + fahrenheit, out var m)
+                                     || DateTime.UtcNow - m.quand > TimeSpan.FromMinutes(30)).ToList();
+    using var http = new HttpClient();
+    for (int debut = 0; debut < aFaire.Count; debut += 100)
+    {
+        var paquet = aFaire.Skip(debut).Take(100).ToList();
+        string url = "https://api.open-meteo.com/v1/forecast?latitude=" + string.Join(",", paquet.Select(s => ((double)s["lat"]!).ToString(ci)))
+            + "&longitude=" + string.Join(",", paquet.Select(s => ((double)s["lon"]!).ToString(ci)))
+            + "&current=snow_depth,wind_speed_10m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min"
+            + "&hourly=snowfall&past_hours=24&forecast_hours=0&forecast_days=1&timezone=auto"
+            + (fahrenheit ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
+        JsonNode rep = JsonNode.Parse(await http.GetStringAsync(url))!;
+        var lieux = rep is JsonArray tableau ? tableau.ToList() : new List<JsonNode?> { rep };
+        for (int i = 0; i < lieux.Count && i < paquet.Count; i++)
+        {
+            JsonNode l = lieux[i]!;
+            double neige24h = 0;
+            foreach (var v in l["hourly"]!["snowfall"]!.AsArray()) neige24h += (double?)v ?? 0;   // cm
+            double hauteur = ((double?)l["current"]!["snow_depth"] ?? 0) * 100;                    // m -> cm
+            if (fahrenheit) { neige24h /= 2.54; hauteur /= 2.54; }                                // pouces
+            var (icone, cle) = Ciel((int?)l["current"]!["weather_code"] ?? 3, ((int?)l["current"]!["is_day"] ?? 1) == 1);
+            meteoStations[(string)paquet[i]["id"]! + fahrenheit] = (DateTime.UtcNow, new JsonObject
+            {
+                ["ns"] = Math.Round(neige24h).ToString(ci),
+                ["sbd"] = Math.Round(hauteur).ToString(ci),
+                ["tl"] = Math.Round((double?)l["daily"]!["temperature_2m_min"]![0] ?? 0).ToString(ci),
+                ["th"] = Math.Round((double?)l["daily"]!["temperature_2m_max"]![0] ?? 0).ToString(ci),
+                ["icn"] = icone,
+                ["pc"] = francais ? Francais(cle) : cle,
+                ["ws"] = Math.Round((double?)l["current"]!["wind_speed_10m"] ?? 0).ToString(ci)
+            });
+        }
+    }
+}
+
+// Toutes les stations d'un pays (OpenStreetMap), gardees 24 h
+var stationsParPays = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, List<JsonObject> liste)>();
+async Task<List<JsonObject>> StationsDuPays(string pays)
+{
+    if (stationsParPays.TryGetValue(pays, out var c) && DateTime.UtcNow - c.quand < TimeSpan.FromHours(24)) return c.liste;
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+    string requete = "[out:json][timeout:80];area[\"ISO3166-1\"=\"" + pays + "\"][admin_level=2]->.p;"
+        + "(way[\"landuse\"=\"winter_sports\"][\"name\"](area.p);relation[\"landuse\"=\"winter_sports\"][\"name\"](area.p););out center tags;";
+    var rep = await http.PostAsync("https://overpass-api.de/api/interpreter",
+        new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete }));
+    var liste = new List<JsonObject>();
+    if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>> Overpass a repondu " + (int)rep.StatusCode); return liste; }
+    var noms = new HashSet<string>();
+    foreach (var e in JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray())
+    {
+        string nom = (string?)e!["tags"]?["name"] ?? "";
+        JsonNode? centre = e["center"];
+        if (nom == "" || centre == null || !noms.Add(nom)) continue;
+        string id = "osm" + ((string)e["type"]!)[0] + (long)e["id"]!;
+        var station = new JsonObject
+        {
+            ["id"] = id, ["nom"] = nom, ["pays"] = pays,
+            ["lat"] = Math.Round((double)centre["lat"]!, 4), ["lon"] = Math.Round((double)centre["lon"]!, 4)
+        };
+        stationsSki[id] = station;
+        liste.Add(station);
+    }
+    stationsParPays[pays] = (DateTime.UtcNow, liste);
+    return liste;
+}
+
+// Une station au format de la grande page "Stations de ski"
+JsonObject StationPourListe(JsonObject s, bool fahrenheit, string paysParDefaut)
+{
+    string cc = (string?)s["pays"] ?? paysParDefaut;
+    string nomPays = cc;
+    try { nomPays = new RegionInfo(cc).DisplayName; } catch { }
+    var r = new JsonObject
+    {
+        ["id"] = (string)s["id"]!,
+        ["loc"] = new JsonObject
+        {
+            ["nm"] = (string)s["nom"]!, ["ct"] = (string)s["nom"]!, ["st"] = "", ["rg"] = nomPays,
+            ["co"] = nomPays, ["cc"] = cc, ["la"] = (double)s["lat"]!, ["lo"] = (double)s["lon"]!
+        },
+        ["ol"] = "--", ["ot"] = "--", ["std"] = "--", ["st"] = ""
+    };
+    if (meteoStations.TryGetValue((string)s["id"]! + fahrenheit, out var m))
+    {
+        r["ns"] = (string)m.meteo["ns"]!;
+        r["sbd"] = (string)m.meteo["sbd"]!;
+        r["std"] = (string)m.meteo["sbd"]!; // une seule hauteur connue : la meme en bas et en haut
+    }
+    else { r["ns"] = "--"; r["sbd"] = "--"; }
+    return r;
+}
+
+string PaysDeLaLangue(string lang)
+{
+    // "fr-FR" -> "FR" ; sinon la France par defaut
+    var morceaux = lang.Split('-');
+    return morceaux.Length > 1 && morceaux[^1].Length == 2 ? morceaux[^1].ToUpper() : "FR";
+}
+
+// Grande page : toutes les stations du pays
+app.MapGet("/SkiBeachService.svc/ECVResorts", async (HttpRequest req) =>
+{
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    string lang = req.Query["lang"].ToString();
+    string pays = PaysDeLaLangue(lang);
+    Console.WriteLine(">>> Liste des stations de ski du pays " + pays);
+    var stations = await StationsDuPays(pays);
+    await MeteoDesStations(stations, fahrenheit, lang.StartsWith("fr"));
+    var resorts = new JsonArray();
+    foreach (var s in stations) resorts.Add(StationPourListe(s, fahrenheit, pays));
+    Console.WriteLine(">>> " + stations.Count + " stations envoyees");
+    return Results.Text(new JsonObject { ["resorts"] = resorts }.ToJsonString(), "application/json");
+});
+
+// Grande page, filtre "A proximite" : stations dans un rayon de dist km
+app.MapGet("/SkiBeachService.svc/NearByECVResorts", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    double lat = double.Parse(req.Query["lat"].ToString(), ci);
+    double lon = double.Parse(req.Query["lon"].ToString(), ci);
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    string lang = req.Query["lang"].ToString();
+    double.TryParse(req.Query["dist"].ToString(), NumberStyles.Any, ci, out double dist);
+    if (dist <= 0) dist = 400;
+    if (fahrenheit) dist *= 1.609; // miles -> km
+    Console.WriteLine(">>> Stations de ski a moins de " + Math.Round(dist) + " km");
+    var stations = (await StationsProches(lat, lon, 60)).Where(s => (double)s["distance"]! <= dist).ToList();
+    await MeteoDesStations(stations, fahrenheit, lang.StartsWith("fr"));
+    var resorts = new JsonArray();
+    foreach (var s in stations) resorts.Add(StationPourListe(s, fahrenheit, PaysDeLaLangue(lang)));
+    return Results.Text(new JsonObject { ["resorts"] = resorts }.ToJsonString(), "application/json");
+});
+
+// Grande page : la meteo de chaque station deja envoyee
+app.MapGet("/SkiBeachService.svc/ECVResortsWeather", (HttpRequest req) =>
+{
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    var donnees = new JsonArray();
+    foreach (var (cle, m) in meteoStations)
+    {
+        if (!cle.EndsWith(fahrenheit.ToString())) continue;
+        string id = cle.Substring(0, cle.Length - fahrenheit.ToString().Length);
+        var w = (JsonObject)m.meteo.DeepClone();
+        w.Remove("ns"); w.Remove("sbd");
+        donnees.Add(new JsonObject { ["id"] = id, ["wdata"] = w });
+    }
+    Console.WriteLine(">>> Meteo de " + donnees.Count + " stations envoyee");
+    return Results.Text(new JsonObject { ["wthrData"] = donnees }.ToJsonString(), "application/json");
+});
+
+// Retrouve une station par son identifiant (memoire du serveur, sinon on redemande a OpenStreetMap)
+async Task<JsonObject?> StationParId(string id)
+{
+    if (stationsSki.TryGetValue(id, out var connue)) return connue;
+    if (id.Length < 5 || !id.StartsWith("osm")) return null;
+    string type = id[3] switch { 'w' => "way", 'r' => "relation", 'n' => "node", _ => "" };
+    if (type == "" || !long.TryParse(id.Substring(4), out long numero)) return null;
+    using var http = new HttpClient();
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+    var rep = await http.PostAsync("https://overpass-api.de/api/interpreter", new FormUrlEncodedContent(
+        new Dictionary<string, string> { ["data"] = "[out:json][timeout:25];" + type + "(" + numero + ");out center tags;" }));
+    if (!rep.IsSuccessStatusCode) return null;
+    var e = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray().FirstOrDefault();
+    JsonNode? centre = e?["center"] ?? (e?["lat"] != null ? e : null);
+    if (e == null || centre == null) return null;
+    var station = new JsonObject
+    {
+        ["id"] = id, ["nom"] = (string?)e["tags"]?["name"] ?? id,
+        ["lat"] = Math.Round((double)centre["lat"]!, 4), ["lon"] = Math.Round((double)centre["lon"]!, 4),
+        ["site"] = (string?)e["tags"]?["website"]
+    };
+    stationsSki[id] = station;
+    return station;
+}
+
+// Page detail d'une station
+app.MapGet("/SkiBeachService.svc/Resort", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    string id = req.Query["id"].ToString();
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    Console.WriteLine(">>> Detail de la station " + id);
+    var s = await StationParId(id);
+    if (s == null) return Results.NotFound();
+    double lat = (double)s["lat"]!, lon = (double)s["lon"]!;
+
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat.ToString(ci) + "&longitude=" + lon.ToString(ci)
+        + "&current=temperature_2m,weather_code,is_day,snow_depth"
+        + "&hourly=temperature_2m,apparent_temperature,precipitation_probability,weather_code,wind_speed_10m,is_day,snowfall"
+        + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max,wind_direction_10m_dominant,sunrise,sunset,snowfall_sum,relative_humidity_2m_mean"
+        + "&past_hours=24&forecast_days=7&timezone=auto" + (fahrenheit ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
+    using var http = new HttpClient();
+    JsonNode om = JsonNode.Parse(await http.GetStringAsync(url))!;
+    JsonNode cur = om["current"]!, h = om["hourly"]!, d = om["daily"]!;
+    double conv = fahrenheit ? 1 / 2.54 : 1; // cm -> pouces en mode F
+
+    // Neige des dernieres 24 h (les 24 premieres heures du tableau = le passe)
+    double neige24 = 0;
+    for (int i = 0; i < 24 && i < h["snowfall"]!.AsArray().Count; i++) neige24 += (double?)h["snowfall"]![i] ?? 0;
+    double hauteur = ((double?)cur["snow_depth"] ?? 0) * 100;
+    var (iconeAct, cleAct) = Ciel((int?)cur["weather_code"] ?? 3, ((int?)cur["is_day"] ?? 1) == 1);
+
+    // Prevision de neige jour par jour (date en millisecondes, "heure locale vue comme UTC")
+    var frcsts = new JsonArray();
+    var jours = new JsonArray();
+    for (int i = 0; i < d["time"]!.AsArray().Count; i++)
+    {
+        DateTime jour = DateTime.ParseExact((string)d["time"]![i]!, "yyyy-MM-dd", ci);
+        long ms = (long)(DateTime.SpecifyKind(jour, DateTimeKind.Utc) - DateTime.UnixEpoch).TotalMilliseconds;
+        frcsts.Add(new JsonObject { ["date"] = ms, ["snfl"] = Math.Round(((double?)d["snowfall_sum"]![i] ?? 0) * conv) });
+        var (icone, cle) = Ciel((int?)d["weather_code"]![i] ?? 3, true);
+        var (iconeNuit, cleNuit) = Ciel((int?)d["weather_code"]![i] ?? 3, false);
+        string vent = Boussole((double?)d["wind_direction_10m_dominant"]![i] ?? 0);
+        jours.Add(new JsonObject
+        {
+            ["Date"] = Kif(jour), ["TempHigh"] = Math.Round((double?)d["temperature_2m_max"]![i] ?? 0),
+            ["TempLow"] = Math.Round((double?)d["temperature_2m_min"]![i] ?? 0),
+            ["PrecipChance"] = (double?)d["precipitation_probability_max"]![i] ?? 0,
+            ["Sunrise"] = Kif(DateTime.Parse((string)d["sunrise"]![i]!, ci)), ["Sunset"] = Kif(DateTime.Parse((string)d["sunset"]![i]!, ci)),
+            ["WindSpeed"] = Math.Round((double?)d["wind_speed_10m_max"]![i] ?? 0), ["WindDirection"] = vent,
+            ["IconCode"] = icone, ["ProviderCaption"] = cle, ["Humidity"] = Math.Round((double?)d["relative_humidity_2m_mean"]![i] ?? 0),
+            ["NightIconCode"] = iconeNuit, ["NightProviderCaption"] = cleNuit,
+            ["NightPrecipChance"] = (double?)d["precipitation_probability_max"]![i] ?? 0,
+            ["NightWindSpeed"] = Math.Round((double?)d["wind_speed_10m_max"]![i] ?? 0), ["NightWindDirection"] = vent,
+            ["NightHumidity"] = Math.Round((double?)d["relative_humidity_2m_mean"]![i] ?? 0)
+        });
+    }
+
+    // Heure par heure : les 24 prochaines heures
+    var heures = new JsonArray();
+    for (int i = 24; i < 48 && i < h["time"]!.AsArray().Count; i++)
+    {
+        var (icone, cle) = Ciel((int?)h["weather_code"]![i] ?? 3, ((int?)h["is_day"]![i] ?? 1) == 1);
+        heures.Add(new JsonObject
+        {
+            ["Tm"] = Kif(DateTime.Parse((string)h["time"]![i]!, ci)), ["Temp"] = Math.Round((double?)h["temperature_2m"]![i] ?? 0),
+            ["FlsLk"] = Math.Round((double?)h["apparent_temperature"]![i] ?? 0),
+            ["PrcpChnc"] = (double?)h["precipitation_probability"]![i] ?? 0, ["Icn"] = icone, ["Cptn"] = cle,
+            ["wndSpd"] = Math.Round((double?)h["wind_speed_10m"]![i] ?? 0)
+        });
+    }
+
+    string fond = "http://" + req.Host + "/backgrounds/snow.jpg";
+    double altitude = (double?)om["elevation"] ?? 0;
+    var reponse = new JsonObject
+    {
+        ["id"] = id, ["unit"] = fahrenheit ? "F" : "C", ["AlertsCount"] = 0, ["IsHourlyForecastByDayAvailable"] = false,
+        ["loc"] = new JsonObject { ["nm"] = (string)s["nom"]!, ["ct"] = (string)s["nom"]!, ["co"] = "", ["la"] = lat, ["lo"] = lon },
+        ["attr"] = new JsonObject { ["text"] = "OpenStreetMap / Open-Meteo", ["link"] = "https://www.openstreetmap.org/copyright" },
+        ["heroData"] = new JsonObject
+        {
+            ["hrImg"] = new JsonObject { ["u"] = fond, ["w"] = 1920, ["h"] = 1440, ["ancr"] = "Left", ["attr"] = "", ["cptn"] = "" },
+            ["lwResHrImg"] = new JsonObject { ["u"] = fond, ["w"] = 1920, ["h"] = 1440 },
+            ["frsSnw"] = Math.Round(neige24 * conv), ["bsDpth"] = Math.Round(hauteur * conv),
+            ["cc"] = new JsonObject { ["temp"] = Math.Round((double?)cur["temperature_2m"] ?? 0), ["cptn"] = cleAct },
+            ["tImg"] = new JsonObject { ["u"] = "/images/skycodes/89x89/" + iconeAct + ".png" },
+            ["frcsts"] = frcsts
+        },
+        ["ovrwData"] = new JsonObject
+        {
+            // Altitude du point donnee par Open-Meteo (approximative : on ne connait pas le bas et le haut des pistes)
+            ["intrDt"] = new JsonObject { ["elvBs"] = altitude, ["elvTp"] = altitude, ["vDrp"] = 0, ["web"] = (string?)s["site"] },
+            ["snwDt"] = new JsonObject { ["frsSnw"] = Math.Round(neige24 * conv), ["bsDpth"] = Math.Round(hauteur * conv) }
+        },
+        ["dly"] = new JsonObject { ["Provider"] = "Open-Meteo", ["DailyConditions"] = jours },
+        ["hrly"] = new JsonObject { ["Provid"] = "Open-Meteo", ["Hrly"] = heures }
+    };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+
+// Stations proches d'une autre station (page detail)
+app.MapGet("/SkiBeachService.svc/NearbyResortsById", async (HttpRequest req) =>
+{
+    string id = req.Query["id"].ToString();
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    var s = await StationParId(id);
+    var resorts = new JsonArray();
+    if (s != null)
+    {
+        var stations = (await StationsProches((double)s["lat"]!, (double)s["lon"]!, 9)).Where(x => (string)x["id"]! != id).Take(8).ToList();
+        var neige = await NeigeFraiche(stations);
+        for (int i = 0; i < stations.Count; i++)
+            resorts.Add(new JsonObject
+            {
+                ["id"] = (string)stations[i]["id"]!,
+                ["loc"] = new JsonObject { ["la"] = (double)stations[i]["lat"]!, ["lo"] = (double)stations[i]["lon"]!,
+                    ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = "", ["cc"] = "" },
+                ["ns"] = Math.Round(fahrenheit ? neige[i] / 2.54 : neige[i])
+            });
+    }
+    return Results.Text(new JsonObject { ["resorts"] = resorts }.ToJsonString(), "application/json");
+});
+
+// ===== Grande page "Cartes meteo" : images animees (une image par heure) =====
+// Limites de chaque region (nord, ouest, sud, est), reprises des reglages de l'app (BaseMapRegions, zone "pan")
+var regionsCartes = new Dictionary<string, (double nord, double ouest, double sud, double est)>
+{
+    ["world"] = (65, -160, -25, 160), ["northamerica"] = (84, -172.5, 7, -11), ["southamerica"] = (23, -135, -69, -4),
+    ["europe"] = (77, -35.5, 25, 64), ["asia"] = (82, 10, -18, 179), ["australia"] = (16, 80, -50, 179), ["africa"] = (55, -60, -51, 115)
+};
+// Une fois fabriquees, les images d'une region sont gardees 30 minutes
+var animations = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, JsonObject reponse)>();
+// Grille de points Open-Meteo de chaque region (les 3 informations d'un coup), gardee 30 minutes
+var grillesRegions = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, JsonArray points)>();
+
+app.MapGet("/weatherService.svc/MapsResponse", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    string region = req.Query["region"].ToString().ToLower();
+    string type = req.Query["maptype"].ToString().ToLower();
+    if (type == "cloud") type = "clouds"; // l'onglet Nuages envoie "cloud" (sans s)
+    Console.WriteLine(">>> Carte animee demandee : " + region + " / " + type);
+    if (!regionsCartes.ContainsKey(region)) region = "europe";
+    var b = regionsCartes[region];
+    string sousType = req.Query["mapsubtype"].ToString().ToLower();
+    // Radar "previsions" : pas de vraie prevision radar gratuite, on montre la pluie prevue (comme Precipitations)
+    if (type == "radar" && sousType == "forecast") type = "precipitation";
+    if (type != "temperature" && type != "precipitation" && type != "clouds" && type != "satellite" && type != "radar")
+        return Results.NotFound();
+
+    string cle = region + "-" + type;
+    if (animations.TryGetValue(cle, out var deja) && DateTime.UtcNow - deja.quand < TimeSpan.FromMinutes(30))
+        return Results.Text(deja.reponse.ToJsonString(), "application/json");
+
+    if (type == "radar")
+    {
+        // Radar reel des Etats-Unis : mosaique MRMS de la NOAA (BREF QCD), domaine public, en Web Mercator.
+        // Une image toutes les 20 minutes sur les 2 dernieres heures ; en dehors des Etats-Unis, l'image est transparente.
+        const double Rr = 6378137;
+        double rxO = b.ouest * Math.PI / 180 * Rr, rxE = b.est * Math.PI / 180 * Rr;
+        double ryN = Mercator(b.nord) * Rr, ryS = Mercator(b.sud) * Rr;
+        int hRad = 600, lRad = (int)Math.Round(hRad * (rxE - rxO) / (ryN - ryS));
+        string tamponRad = DateTime.UtcNow.ToString("yyMMddHHmm", ci);
+        // On part de l'heure actuelle arrondie a 10 minutes, moins 10 minutes (le temps que la NOAA publie)
+        DateTime maintenant = DateTime.UtcNow.AddMinutes(-10);
+        maintenant = new DateTime(maintenant.Year, maintenant.Month, maintenant.Day, maintenant.Hour, maintenant.Minute / 10 * 10, 0, DateTimeKind.Utc);
+        var imagesRad = new JsonArray();
+        using var httpRad = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        for (int n = 5; n >= 0; n--)
+        {
+            DateTime instant = maintenant.AddMinutes(-20 * n);
+            string urlRad = "https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&request=GetMap&version=1.1.1"
+                + "&layers=conus_bref_qcd&styles=&format=image/png&transparent=true&srs=EPSG:3857"
+                + "&bbox=" + rxO.ToString("0", ci) + "," + ryS.ToString("0", ci) + "," + rxE.ToString("0", ci) + "," + ryN.ToString("0", ci)
+                + "&width=" + lRad + "&height=" + hRad + "&time=" + instant.ToString("yyyy-MM-ddTHH:mm:00Z", ci);
+            var repRad = await httpRad.GetAsync(urlRad);
+            string typeRad = repRad.Content.Headers.ContentType?.MediaType ?? "?";
+            byte[] octetsRad = repRad.IsSuccessStatusCode ? await repRad.Content.ReadAsByteArrayAsync() : Array.Empty<byte>();
+            Console.WriteLine(">>> NOAA radar " + instant.ToString("HH:mm", ci) + " UTC : " + (int)repRad.StatusCode + ", " + typeRad + ", " + octetsRad.Length + " octets");
+            if (!typeRad.StartsWith("image/")) continue;
+            string nomRad = cle + "-" + tamponRad + "-" + n + ".png";
+            cartes[nomRad] = octetsRad;
+            imagesRad.Add(new JsonObject { ["ImageUrl"] = "http://" + req.Host + "/cartes/" + nomRad, ["SnapTime"] = instant.ToString("MMddyyHHmmss", ci) });
+        }
+        foreach (var vieux in cartes.Keys.Where(k => k.StartsWith(cle + "-") && !k.Contains("-" + tamponRad + "-")).ToList()) cartes.TryRemove(vieux, out _);
+        if (imagesRad.Count == 0) return Results.StatusCode(502);
+        var repRadJson = new JsonObject
+        {
+            ["HighResMapDetails"] = new JsonObject
+            {
+                ["Width"] = lRad.ToString(ci), ["Height"] = hRad.ToString(ci), ["Alpha"] = "1",
+                ["MapBounds"] = new JsonObject
+                {
+                    ["North"] = b.nord.ToString(ci), ["West"] = b.ouest.ToString(ci),
+                    ["South"] = b.sud.ToString(ci), ["East"] = b.est.ToString(ci)
+                },
+                ["MapList"] = imagesRad
+            }
+        };
+        // Le radar change vite : on ne le garde que 10 minutes
+        animations[cle] = (DateTime.UtcNow.AddMinutes(-20), repRadJson);
+        Console.WriteLine(">>> " + imagesRad.Count + " images radar de la NOAA (" + lRad + " x " + hRad + " px)");
+        return Results.Text(repRadJson.ToJsonString(), "application/json");
+    }
+
+    if (type == "satellite")
+    {
+        // Photos satellite "vraies couleurs" de la NASA (GIBS, VIIRS, une par jour, licence CC0).
+        // La NASA les fournit directement en projection Web Mercator (EPSG:3857), comme la carte Bing.
+        const double R = 6378137;
+        double xO = b.ouest * Math.PI / 180 * R, xE = b.est * Math.PI / 180 * R;
+        double yN = Mercator(b.nord) * R, yS = Mercator(b.sud) * R;
+        int hSat = 600, lSat = (int)Math.Round(hSat * (xE - xO) / (yN - yS));
+        string tamponSat = DateTime.UtcNow.ToString("yyMMddHHmm", ci);
+        var photos = new JsonArray();
+        using var httpSat = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        for (int jour = 3; jour >= 1; jour--) // les 3 derniers jours complets
+        {
+            DateTime date = DateTime.UtcNow.Date.AddDays(-jour);
+            // On essaie plusieurs satellites (meme instrument VIIRS) : on garde la premiere photo qui n'est pas noire.
+            // Une photo vide est tres legere ; une vraie photo pese beaucoup plus.
+            // En PNG "transparent", les zones sans photo (nuit polaire, trous entre deux passages) laissent voir le fond de carte.
+            byte[]? photo = null;
+            foreach (string couche in new[] { "VIIRS_NOAA20_CorrectedReflectance_TrueColor", "VIIRS_NOAA21_CorrectedReflectance_TrueColor",
+                                              "VIIRS_SNPP_CorrectedReflectance_TrueColor", "MODIS_Terra_CorrectedReflectance_TrueColor" })
+            {
+                string urlSat = "https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?service=WMS&request=GetMap&version=1.1.1"
+                    + "&layers=" + couche + "&styles=&format=image/png&transparent=true&srs=EPSG:3857"
+                    + "&bbox=" + xO.ToString("0", ci) + "," + yS.ToString("0", ci) + "," + xE.ToString("0", ci) + "," + yN.ToString("0", ci)
+                    + "&width=" + lSat + "&height=" + hSat + "&time=" + date.ToString("yyyy-MM-dd", ci);
+                var repSat = await httpSat.GetAsync(urlSat);
+                byte[] octets = repSat.IsSuccessStatusCode ? await repSat.Content.ReadAsByteArrayAsync() : Array.Empty<byte>();
+                string typeRecu = repSat.Content.Headers.ContentType?.MediaType ?? "?";
+                Console.WriteLine(">>> NASA " + couche + " " + date.ToString("dd/MM", ci) + " : " + (int)repSat.StatusCode + ", " + typeRecu + ", " + octets.Length + " octets");
+                if (typeRecu.StartsWith("image/") && octets.Length > 30000) { photo = octets; break; }
+            }
+            if (photo == null) continue;
+            photo = NoirEnTransparent(photo) ?? photo; // le noir (zones sans photo) devient transparent
+            string nomSat = cle + "-" + tamponSat + "-" + jour + ".png";
+            cartes[nomSat] = photo;
+            photos.Add(new JsonObject { ["ImageUrl"] = "http://" + req.Host + "/cartes/" + nomSat, ["SnapTime"] = date.AddHours(12).ToString("MMddyyHHmmss", ci) });
+        }
+        foreach (var vieux in cartes.Keys.Where(n => n.StartsWith(cle + "-") && !n.Contains("-" + tamponSat + "-")).ToList()) cartes.TryRemove(vieux, out _);
+        if (photos.Count == 0) return Results.StatusCode(502);
+        var repSatJson = new JsonObject
+        {
+            ["HighResMapDetails"] = new JsonObject
+            {
+                ["Width"] = lSat.ToString(ci), ["Height"] = hSat.ToString(ci), ["Alpha"] = "1",
+                ["MapBounds"] = new JsonObject
+                {
+                    ["North"] = b.nord.ToString(ci), ["West"] = b.ouest.ToString(ci),
+                    ["South"] = b.sud.ToString(ci), ["East"] = b.est.ToString(ci)
+                },
+                ["MapList"] = photos
+            }
+        };
+        animations[cle] = (DateTime.UtcNow, repSatJson);
+        Console.WriteLine(">>> " + photos.Count + " photos satellite de la NASA (" + lSat + " x " + hSat + " px)");
+        return Results.Text(repSatJson.ToJsonString(), "application/json");
+    }
+
+    // Grille d'environ 150 points sur la region. Open-Meteo compte chaque point comme un appel (limite gratuite :
+    // ~600 par minute), donc on demande les 3 informations d'un coup et on garde la grille 30 minutes pour les 3 onglets.
+    double pas = Math.Max(1, Math.Round(Math.Sqrt((b.nord - b.sud) * (b.est - b.ouest) / 150.0), 1));
+    int nx = (int)Math.Floor((b.est - b.ouest) / pas) + 1, ny = (int)Math.Floor((b.nord - b.sud) / pas) + 1;
+    double sudGrille = b.nord - (ny - 1) * pas, estGrille = b.ouest + (nx - 1) * pas;
+    string variable = type == "temperature" ? "temperature_2m" : type == "precipitation" ? "precipitation" : "cloud_cover";
+    JsonArray points;
+    if (grillesRegions.TryGetValue(region, out var g) && DateTime.UtcNow - g.quand < TimeSpan.FromMinutes(30)) points = g.points;
+    else
+    {
+        var lats = new List<string>(); var lons = new List<string>();
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++)
+            {
+                lats.Add((b.nord - j * pas).ToString("0.#", ci));
+                lons.Add((b.ouest + i * pas).ToString("0.#", ci));
+            }
+        string url = "https://api.open-meteo.com/v1/forecast?latitude=" + string.Join(",", lats) + "&longitude=" + string.Join(",", lons)
+            + "&hourly=temperature_2m,precipitation,cloud_cover&forecast_hours=12&timezone=GMT";
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        var rep = await http.GetAsync(url);
+        if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>> Open-Meteo a repondu " + (int)rep.StatusCode); return Results.StatusCode(502); }
+        points = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!.AsArray();
+        grillesRegions[region] = (DateTime.UtcNow, points);
+    }
+
+    // Taille de l'image : sa forme doit suivre la projection Mercator de la carte Bing
+    int hauteur = 600;
+    double largeurMerc = (estGrille - b.ouest) / 360.0, hauteurMerc = (Mercator(b.nord) - Mercator(sudGrille)) / (2 * Math.PI);
+    int largeur = (int)Math.Round(hauteur * largeurMerc / hauteurMerc);
+    Func<double, (byte, byte, byte, byte)> couleur = type == "temperature" ? CouleurTemperature : type == "precipitation" ? CouleurPluie : CouleurNuages;
+
+    string tampon = DateTime.UtcNow.ToString("yyMMddHHmm", ci);
+    var images = new JsonArray();
+    JsonArray heuresUtc = points[0]!["hourly"]!["time"]!.AsArray();
+    for (int h = 0; h < heuresUtc.Count; h += 2) // une image toutes les 2 heures
+    {
+        var grille = new double[ny, nx];
+        for (int k = 0; k < points.Count && k < nx * ny; k++)
+            grille[k / nx, k % nx] = (double?)points[k]!["hourly"]![variable]![h] ?? 0;
+        string nom = cle + "-" + tampon + "-" + h + ".png";
+        cartes[nom] = ImageCarte(grille, b.nord, sudGrille, b.ouest, estGrille, largeur, hauteur, couleur);
+        DateTime heure = DateTime.Parse((string)heuresUtc[h]!, ci);
+        images.Add(new JsonObject { ["ImageUrl"] = "http://" + req.Host + "/cartes/" + nom, ["SnapTime"] = heure.ToString("MMddyyHHmmss", ci) });
+    }
+    // On oublie les anciennes images de cette region
+    foreach (var vieux in cartes.Keys.Where(n => n.StartsWith(cle + "-") && !n.Contains("-" + tampon + "-")).ToList()) cartes.TryRemove(vieux, out _);
+
+    var reponse = new JsonObject
+    {
+        ["HighResMapDetails"] = new JsonObject
+        {
+            ["Width"] = largeur.ToString(ci), ["Height"] = hauteur.ToString(ci), ["Alpha"] = "1",
+            ["MapBounds"] = new JsonObject
+            {
+                ["North"] = b.nord.ToString(ci), ["West"] = b.ouest.ToString(ci),
+                ["South"] = sudGrille.ToString(ci), ["East"] = estGrille.ToString(ci)
+            },
+            ["MapList"] = images
+        }
+    };
+    animations[cle] = (DateTime.UtcNow, reponse);
+    Console.WriteLine(">>> " + images.Count + " images fabriquees (" + nx + " x " + ny + " points, " + largeur + " x " + hauteur + " px)");
+    return Results.Text(reponse.ToJsonString(), "application/json");
 });
 
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
@@ -725,4 +1324,104 @@ static uint Crc32(byte[] donnees)
             crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
     }
     return ~crc;
+}
+
+// Distance entre deux points du globe, en kilometres (formule de haversine)
+static double DistanceKm(double lat1, double lon1, double lat2, double lon2)
+{
+    double r = Math.PI / 180;
+    double a = Math.Pow(Math.Sin((lat2 - lat1) * r / 2), 2)
+             + Math.Cos(lat1 * r) * Math.Cos(lat2 * r) * Math.Pow(Math.Sin((lon2 - lon1) * r / 2), 2);
+    return Math.Round(6371 * 2 * Math.Asin(Math.Sqrt(a)));
+}
+
+// Lit un PNG (8 bits par couleur), rend transparents les pixels presque noirs, puis le reecrit avec Png().
+// Renvoie null si le format n'est pas pris en charge (on garde alors l'image d'origine).
+static byte[]? NoirEnTransparent(byte[] fichier)
+{
+    try
+    {
+        int pos = 8, largeur = 0, hauteur = 0, profondeur = 0, typeCouleur = 0;
+        byte[] palette = Array.Empty<byte>(), transparencePalette = Array.Empty<byte>();
+        using var donnees = new MemoryStream();
+        while (pos + 8 <= fichier.Length)
+        {
+            int taille = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(fichier.AsSpan(pos));
+            string type = System.Text.Encoding.ASCII.GetString(fichier, pos + 4, 4);
+            var corps = fichier.AsSpan(pos + 8, taille);
+            if (type == "IHDR")
+            {
+                largeur = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(corps);
+                hauteur = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(corps.Slice(4));
+                profondeur = corps[8]; typeCouleur = corps[9];
+                if (corps[12] != 0) return null; // image entrelacee : pas prise en charge
+            }
+            else if (type == "PLTE") palette = corps.ToArray();
+            else if (type == "tRNS") transparencePalette = corps.ToArray();
+            else if (type == "IDAT") donnees.Write(corps);
+            else if (type == "IEND") break;
+            pos += 12 + taille;
+        }
+        if (profondeur != 8) return null;
+        int canaux = typeCouleur switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 0 };
+        if (canaux == 0) return null;
+
+        // Decompression (zlib) puis annulation des "filtres" PNG ligne par ligne
+        donnees.Position = 0;
+        using var z = new System.IO.Compression.ZLibStream(donnees, System.IO.Compression.CompressionMode.Decompress);
+        using var brut = new MemoryStream();
+        z.CopyTo(brut);
+        byte[] b = brut.ToArray();
+        int ligne = largeur * canaux;
+        var pixels = new byte[hauteur * ligne];
+        for (int y = 0; y < hauteur; y++)
+        {
+            byte filtre = b[y * (ligne + 1)];
+            for (int x = 0; x < ligne; x++)
+            {
+                int v = b[y * (ligne + 1) + 1 + x];
+                int a = x >= canaux ? pixels[y * ligne + x - canaux] : 0;              // pixel de gauche
+                int h = y > 0 ? pixels[(y - 1) * ligne + x] : 0;                       // pixel du dessus
+                int c = (x >= canaux && y > 0) ? pixels[(y - 1) * ligne + x - canaux] : 0; // en haut a gauche
+                int ajout = filtre switch
+                {
+                    1 => a, 2 => h, 3 => (a + h) / 2,
+                    4 => Paeth(a, h, c),
+                    _ => 0
+                };
+                pixels[y * ligne + x] = (byte)(v + ajout);
+            }
+        }
+
+        // Conversion en RGBA, noir -> transparent
+        var rgba = new byte[largeur * hauteur * 4];
+        for (int i = 0; i < largeur * hauteur; i++)
+        {
+            byte r, g, bl, al = 255;
+            switch (typeCouleur)
+            {
+                case 0: r = g = bl = pixels[i]; break;
+                case 4: r = g = bl = pixels[i * 2]; al = pixels[i * 2 + 1]; break;
+                case 2: r = pixels[i * 3]; g = pixels[i * 3 + 1]; bl = pixels[i * 3 + 2]; break;
+                case 3:
+                    int k = pixels[i];
+                    r = palette[k * 3]; g = palette[k * 3 + 1]; bl = palette[k * 3 + 2];
+                    if (k < transparencePalette.Length) al = transparencePalette[k];
+                    break;
+                default: r = pixels[i * 4]; g = pixels[i * 4 + 1]; bl = pixels[i * 4 + 2]; al = pixels[i * 4 + 3]; break;
+            }
+            if (r < 6 && g < 6 && bl < 6) al = 0;
+            rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = bl; rgba[i * 4 + 3] = al;
+        }
+        return Png(largeur, hauteur, rgba);
+    }
+    catch { return null; }
+}
+
+// Filtre "Paeth" du format PNG : choisit le voisin le plus proche de (gauche + dessus - haut-gauche)
+static int Paeth(int a, int b, int c)
+{
+    int p = a + b - c, pa = Math.Abs(p - a), pb = Math.Abs(p - b), pc = Math.Abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    return pb <= pc ? b : c;
 }
