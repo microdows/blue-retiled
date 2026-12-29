@@ -57,6 +57,23 @@ The code in this repository is released under the [MIT License](LICENSE). Third-
 
 This is an independent fan project. It is not affiliated with, endorsed by or sponsored by Microsoft. Windows is a trademark of Microsoft Corporation.
 
+## Data sources
+
+The ReTiled server (`server/ReTiledServer`) brings the built-in Weather app back to life with free and open data. Thanks to:
+
+| Source | Used for | License / terms |
+|---|---|---|
+| [Open-Meteo](https://open-meteo.com) | Forecasts, current weather, hourly data, temperature, precipitation and cloud maps, snow | [CC BY 4.0](https://open-meteo.com/en/license) |
+| [NASA GIBS](https://www.earthdata.nasa.gov/engage/open-data-services-software/earthdata-developer-portal/gibs-api) | Satellite map (VIIRS / MODIS true color) | No restrictions (open data) |
+| [NOAA / National Weather Service](https://www.weather.gov) | Radar map (MRMS reflectivity, United States only) | Public domain |
+| [OpenStreetMap](https://www.openstreetmap.org/copyright) | Ski resorts (names, locations, websites) and their country | [ODbL](https://opendatacommons.org/licenses/odbl/) — © OpenStreetMap contributors |
+
+We acknowledge the use of imagery provided by services from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS).
+
+Radar images come from NOAA but are processed by ReTiled (resized and re-encoded). They are not an official NOAA or NWS product and must not be used for safety decisions.
+
+The weather background photos have their own credits in [`server/ReTiledServer/Backgrounds/CREDITS.md`](server/ReTiledServer/Backgrounds/CREDITS.md).
+
 ---
 
 Made by [Microdows](https://github.com/microdows) 💙

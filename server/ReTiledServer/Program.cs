@@ -450,22 +450,44 @@ app.MapGet("/retiled/copyright", () =>
 // On garde en memoire les stations deja trouvees, pour les pages de detail.
 var stationsSki = new System.Collections.Concurrent.ConcurrentDictionary<string, JsonObject>();
 
+// Une seule demande a la fois a Overpass (OpenStreetMap), et jusqu'a 3 essais si le serveur dit "trop vite" (429)
+var fileOverpass = new SemaphoreSlim(1, 1);
+async Task<string?> DemanderOverpass(string requete, int secondes = 60)
+{
+    await fileOverpass.WaitAsync();
+    try
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(secondes) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+        for (int essai = 1; essai <= 3; essai++)
+        {
+            var rep = await http.PostAsync("https://overpass-api.de/api/interpreter",
+                new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete }));
+            if (rep.IsSuccessStatusCode) return await rep.Content.ReadAsStringAsync();
+            int code = (int)rep.StatusCode;
+            Console.WriteLine(">>> Overpass a repondu " + code + " (essai " + essai + "/3)");
+            if (code != 429 && code != 504) return null; // autre erreur : inutile de reessayer
+            await Task.Delay(3000 * essai);
+        }
+        return null;
+    }
+    catch (Exception ex) { Console.WriteLine(">>> Overpass injoignable : " + ex.Message); return null; }
+    finally { fileOverpass.Release(); }
+}
+
 // Cherche les stations les plus proches d'un point (on elargit le cercle tant qu'on n'en trouve pas assez)
 async Task<List<JsonObject>> StationsProches(double lat, double lon, int combien)
 {
     var ci = CultureInfo.InvariantCulture;
-    using var http = new HttpClient();
-    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
     var trouvees = new List<JsonObject>();
     foreach (int rayonKm in new[] { 150, 400, 800 })
     {
         string requete = "[out:json][timeout:25];(way[\"landuse\"=\"winter_sports\"][\"name\"](around:" + (rayonKm * 1000)
             + "," + lat.ToString(ci) + "," + lon.ToString(ci) + ");relation[\"landuse\"=\"winter_sports\"][\"name\"](around:"
             + (rayonKm * 1000) + "," + lat.ToString(ci) + "," + lon.ToString(ci) + "););out center tags;";
-        var corps = new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete });
-        var rep = await http.PostAsync("https://overpass-api.de/api/interpreter", corps);
-        if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>> Overpass a repondu " + (int)rep.StatusCode); break; }
-        JsonArray elements = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray();
+        string? texte = await DemanderOverpass(requete);
+        if (texte == null) break;
+        JsonArray elements = JsonNode.Parse(texte)!["elements"]!.AsArray();
 
         trouvees.Clear();
         var noms = new HashSet<string>();
@@ -586,16 +608,13 @@ var stationsParPays = new System.Collections.Concurrent.ConcurrentDictionary<str
 async Task<List<JsonObject>> StationsDuPays(string pays)
 {
     if (stationsParPays.TryGetValue(pays, out var c) && DateTime.UtcNow - c.quand < TimeSpan.FromHours(24)) return c.liste;
-    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
-    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
     string requete = "[out:json][timeout:80];area[\"ISO3166-1\"=\"" + pays + "\"][admin_level=2]->.p;"
         + "(way[\"landuse\"=\"winter_sports\"][\"name\"](area.p);relation[\"landuse\"=\"winter_sports\"][\"name\"](area.p););out center tags;";
-    var rep = await http.PostAsync("https://overpass-api.de/api/interpreter",
-        new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete }));
+    string? texte = await DemanderOverpass(requete, 90);
     var liste = new List<JsonObject>();
-    if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>> Overpass a repondu " + (int)rep.StatusCode); return liste; }
+    if (texte == null) return liste;
     var noms = new HashSet<string>();
-    foreach (var e in JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray())
+    foreach (var e in JsonNode.Parse(texte)!["elements"]!.AsArray())
     {
         string nom = (string?)e!["tags"]?["name"] ?? "";
         JsonNode? centre = e["center"];
@@ -707,23 +726,13 @@ async Task<string> PaysDeLaStation(JsonObject s)
     try
     {
         var ci = CultureInfo.InvariantCulture;
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
         string requete = "[out:json][timeout:25];is_in(" + ((double)s["lat"]!).ToString(ci) + "," + ((double)s["lon"]!).ToString(ci)
             + ")->.a;area.a[\"ISO3166-1\"][\"admin_level\"=\"2\"];out tags;";
-        // OpenStreetMap refuse parfois si on demande trop vite (erreur 429) : on attend un peu et on reessaie
-        for (int essai = 1; essai <= 3 && cc == ""; essai++)
+        string? texte = await DemanderOverpass(requete);
+        if (texte != null)
         {
-            var rep = await http.PostAsync("https://overpass-api.de/api/interpreter",
-                new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete }));
-            if (rep.IsSuccessStatusCode)
-            {
-                var e = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray().FirstOrDefault();
-                cc = (string?)e?["tags"]?["ISO3166-1"] ?? "";
-                break;
-            }
-            Console.WriteLine(">>>   OpenStreetMap a repondu " + (int)rep.StatusCode + " (essai " + essai + "/3)");
-            await Task.Delay(2000 * essai);
+            var e = JsonNode.Parse(texte)!["elements"]!.AsArray().FirstOrDefault();
+            cc = (string?)e?["tags"]?["ISO3166-1"] ?? "";
         }
     }
     catch { }
@@ -745,12 +754,9 @@ async Task<JsonObject?> StationParId(string id)
     if (id.Length < 5 || !id.StartsWith("osm")) return null;
     string type = id[3] switch { 'w' => "way", 'r' => "relation", 'n' => "node", _ => "" };
     if (type == "" || !long.TryParse(id.Substring(4), out long numero)) return null;
-    using var http = new HttpClient();
-    http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
-    var rep = await http.PostAsync("https://overpass-api.de/api/interpreter", new FormUrlEncodedContent(
-        new Dictionary<string, string> { ["data"] = "[out:json][timeout:25];" + type + "(" + numero + ");out center tags;" }));
-    if (!rep.IsSuccessStatusCode) return null;
-    var e = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray().FirstOrDefault();
+    string? texte = await DemanderOverpass("[out:json][timeout:25];" + type + "(" + numero + ");out center tags;");
+    if (texte == null) return null;
+    var e = JsonNode.Parse(texte)!["elements"]!.AsArray().FirstOrDefault();
     JsonNode? centre = e?["center"] ?? (e?["lat"] != null ? e : null);
     if (e == null || centre == null) return null;
     var station = new JsonObject
@@ -994,17 +1000,27 @@ app.MapGet("/weatherService.svc/MapsResponse", async (HttpRequest req) =>
         maintenant = new DateTime(maintenant.Year, maintenant.Month, maintenant.Day, maintenant.Hour, maintenant.Minute / 10 * 10, 0, DateTimeKind.Utc);
         var imagesRad = new JsonArray();
         using var httpRad = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-        for (int n = 5; n >= 0; n--)
+        // Les 6 images sont demandees a la NOAA EN MEME TEMPS (plus rapide : l'app n'a pas le temps d'abandonner)
+        async Task<(int n, DateTime instant, int code, string type, byte[] octets)> ImageRadar(int n)
         {
             DateTime instant = maintenant.AddMinutes(-20 * n);
             string urlRad = "https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&request=GetMap&version=1.1.1"
                 + "&layers=conus_bref_qcd&styles=&format=image/png&transparent=true&srs=EPSG:3857"
                 + "&bbox=" + rxO.ToString("0", ci) + "," + ryS.ToString("0", ci) + "," + rxE.ToString("0", ci) + "," + ryN.ToString("0", ci)
                 + "&width=" + lRad + "&height=" + hRad + "&time=" + instant.ToString("yyyy-MM-ddTHH:mm:00Z", ci);
-            var repRad = await httpRad.GetAsync(urlRad);
-            string typeRad = repRad.Content.Headers.ContentType?.MediaType ?? "?";
-            byte[] octetsRad = repRad.IsSuccessStatusCode ? await repRad.Content.ReadAsByteArrayAsync() : Array.Empty<byte>();
-            Console.WriteLine(">>> NOAA radar " + instant.ToString("HH:mm", ci) + " UTC : " + (int)repRad.StatusCode + ", " + typeRad + ", " + octetsRad.Length + " octets");
+            try
+            {
+                var repRad = await httpRad.GetAsync(urlRad);
+                string typeRad = repRad.Content.Headers.ContentType?.MediaType ?? "?";
+                byte[] octetsRad = repRad.IsSuccessStatusCode ? await repRad.Content.ReadAsByteArrayAsync() : Array.Empty<byte>();
+                return (n, instant, (int)repRad.StatusCode, typeRad, octetsRad);
+            }
+            catch { return (n, instant, 0, "?", Array.Empty<byte>()); }
+        }
+        var resultatsRad = await Task.WhenAll(Enumerable.Range(0, 6).Select(ImageRadar));
+        foreach (var (n, instant, codeRad, typeRad, octetsRad) in resultatsRad.OrderByDescending(r => r.n))
+        {
+            Console.WriteLine(">>> NOAA radar " + instant.ToString("HH:mm", ci) + " UTC : " + codeRad + ", " + typeRad + ", " + octetsRad.Length + " octets");
             if (!typeRad.StartsWith("image/")) continue;
             string nomRad = cle + "-" + tamponRad + "-" + n + ".png";
             // On reecrit l'image avec notre propre generateur de PNG (format simple que l'app accepte, comme pour le satellite)
@@ -1165,8 +1181,35 @@ async Task<IResult> VignetteSki(HttpRequest req)
     if (s == null) return Results.NotFound();
     string unit = req.Query["unit"].ToString().ToUpper() == "F" ? "F" : "C";
     bool francais = req.Query["lang"].ToString().StartsWith("fr", StringComparison.OrdinalIgnoreCase);
-    Console.WriteLine(">>> Vignette de la station " + (string)s["nom"]!);
-    return await VignettePour(((double)s["lat"]!).ToString(ci), ((double)s["lon"]!).ToString(ci), unit, (string)s["nom"]!, francais);
+    string court = NomCourt((string)s["nom"]!);
+    Console.WriteLine(">>> Vignette de la station " + (string)s["nom"]! + " (affiche : " + court + ")");
+    return await VignettePour(((double)s["lat"]!).ToString(ci), ((double)s["lon"]!).ToString(ci), unit, court, francais);
+}
+
+// Nom court pour les vignettes : "Station de ski de Super-Besse" -> "Super-Besse"
+// (on retire le debut generique et ce qui est entre parentheses a la fin)
+string NomCourt(string nom)
+{
+    string court = nom.Trim();
+    int parenthese = court.IndexOf('(');
+    if (parenthese > 0) court = court.Substring(0, parenthese).Trim();
+    string[] debuts =
+    {
+        "station de ski de ", "station de ski d'", "station de ski du ", "station de ski des ", "station de ski ",
+        "station de sports d'hiver de ", "station de sports d'hiver ",
+        "domaine skiable de ", "domaine skiable du ", "domaine skiable ",
+        "domaine nordique de ", "domaine nordique du ", "domaine nordique ",
+        "station de ", "station du ", "station des ", "station "
+    };
+    foreach (string debut in debuts)
+    {
+        if (court.Length > debut.Length && court.StartsWith(debut, StringComparison.OrdinalIgnoreCase))
+        {
+            court = court.Substring(debut.Length).Trim();
+            break; // un seul debut retire
+        }
+    }
+    return court.Length > 0 ? char.ToUpper(court[0]) + court.Substring(1) : nom;
 }
 app.MapGet("/SkiBeachService.svc/SkiLiveTileV2", async (HttpRequest req) => await VignetteSki(req));
 app.MapGet("/SkiBeachService.svc/SkiPinnedTileV2", async (HttpRequest req) => await VignetteSki(req));
@@ -1320,6 +1363,14 @@ static async Task<IResult> VignettePour(string lat, string lon, string unit, str
     string img = "ms-appx:///images/skycodes/89x89/" + icone + ".png";
 
     string E(string t) => System.Security.SecurityElement.Escape(t);
+    // Titre en gros caracteres : "9° Chécy" tient, mais "-1° Super-Besse" serait coupe.
+    // Si c'est trop long, on garde seulement la temperature en gros et le nom passe sur la ligne suivante.
+    bool nomLong = (temp + " " + ville).Length > 11;
+    string titre = nomLong ? temp : temp + " " + ville;
+    // Vignette large (310x150) : un titre + 4 lignes possibles
+    string lignesLarge = nomLong
+        ? "<text id=\"2\">" + E(ville) + "</text><text id=\"3\">" + E(texte) + "</text><text id=\"4\">" + E(mini + " / " + maxi) + "</text>"
+        : "<text id=\"2\">" + E(texte) + "</text><text id=\"3\">" + E(mini + " / " + maxi) + "</text>";
     string xml =
         "<tile><visual version=\"2\">"
       + "<binding template=\"TileSquare150x150PeekImageAndText01\" fallback=\"TileSquarePeekImageAndText01\">"
@@ -1328,11 +1379,11 @@ static async Task<IResult> VignettePour(string lat, string lon, string unit, str
       + "<text id=\"3\">" + E(texte) + "</text><text id=\"4\">" + E(mini + " / " + maxi) + "</text></binding>"
       + "<binding template=\"TileWide310x150SmallImageAndText02\" fallback=\"TileWideSmallImageAndText02\">"
       + "<image id=\"1\" src=\"" + img + "\"/>"
-      + "<text id=\"1\">" + E(temp + " " + ville) + "</text><text id=\"2\">" + E(texte) + "</text>"
-      + "<text id=\"3\">" + E(mini + " / " + maxi) + "</text></binding>"
+      + "<text id=\"1\">" + E(titre) + "</text>" + lignesLarge + "</binding>"
       + "<binding template=\"TileSquare310x310SmallImageAndText01\">"
       + "<image id=\"1\" src=\"" + img + "\"/>"
-      + "<text id=\"1\">" + E(temp + " " + ville) + "</text><text id=\"2\">" + E(texte) + "</text>"
+      // La grande vignette n'a qu'un texte sous le titre (sur 4 lignes max) : on y met le nom + le temps
+      + "<text id=\"1\">" + E(titre) + "</text><text id=\"2\">" + E(nomLong ? ville + " · " + texte + " · " + mini + " / " + maxi : texte) + "</text>"
       + "<text id=\"3\">" + E(mini + " / " + maxi) + "</text></binding>"
       + "</visual></tile>";
     return Results.Text(xml, "text/xml; charset=utf-8");
