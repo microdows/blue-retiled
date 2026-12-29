@@ -353,7 +353,8 @@ app.MapGet("/weatherservice.svc/mapcluster", async (HttpRequest req) =>
             ["MapBounds"] = bornes.DeepClone(),
             ["MapSubType"] = sousType, ["MapType"] = type,
             ["PredictionTime"] = snap, ["SnapTime"] = snap,
-            ["Url"] = "http://" + req.Host + "/cartes/" + nom
+            ["Url"] = "http://" + req.Host + "/cartes/" + nom,
+            ["LegendDataList"] = Legende(type, req.Query["unit"].ToString().ToUpper() == "F", req.Host.ToString())
         });
     }
     Ajouter("temperature", "today", temp, CouleurTemperature);
@@ -845,6 +846,62 @@ var regionsCartes = new Dictionary<string, (double nord, double ouest, double su
     ["world"] = (65, -160, -25, 160), ["northamerica"] = (84, -172.5, 7, -11), ["southamerica"] = (23, -135, -69, -4),
     ["europe"] = (77, -35.5, 25, 64), ["asia"] = (82, 10, -18, 179), ["australia"] = (16, 80, -50, 179), ["africa"] = (55, -60, -51, 115)
 };
+// ===== Legendes des cartes =====
+// Une barre en degrade (memes couleurs que les cartes), fabriquee une seule fois au demarrage.
+// Les valeurs sont reparties a intervalles reguliers entre "debut" et "fin" (en pixels) ; le reste est transparent.
+const int largeurLegende = 300, hauteurLegende = 12, debutLegende = 15, finLegende = 45;
+foreach (var (nomLeg, couleurLeg, valeurs) in new (string, Func<double, (byte, byte, byte, byte)>, double[])[]
+{
+    ("temperature", CouleurTemperature, new double[] { -20, -10, 0, 10, 20, 30, 40 }),
+    ("precipitation", CouleurPluie, new double[] { 0.2, 1, 4, 10 }),
+    ("clouds", CouleurNuages, new double[] { 0, 25, 50, 75, 100 })
+})
+{
+    var px = new byte[largeurLegende * hauteurLegende * 4];
+    int zone = largeurLegende - debutLegende - finLegende;
+    for (int x = debutLegende; x < largeurLegende - finLegende; x++)
+    {
+        // position dans la barre -> valeur (interpolation entre deux valeurs voisines de la liste)
+        double t = (double)(x - debutLegende) / zone * (valeurs.Length - 1);
+        int k = Math.Min((int)t, valeurs.Length - 2);
+        double v = valeurs[k] + (valeurs[k + 1] - valeurs[k]) * (t - k);
+        var (r, g, bl, a) = couleurLeg(v);
+        if (nomLeg == "clouds") a = (byte)Math.Max((int)a, 40); // les nuages tres fins restent visibles sur la legende
+        for (int y = 0; y < hauteurLegende; y++)
+        {
+            int p = (y * largeurLegende + x) * 4;
+            px[p] = r; px[p + 1] = g; px[p + 2] = bl; px[p + 3] = a;
+        }
+    }
+    cartes["legende-" + nomLeg + ".png"] = Png(largeurLegende, hauteurLegende, px);
+}
+
+// La legende au format de l'app (LegendDataList), ou null s'il n'y en a pas pour ce type de carte
+JsonArray? Legende(string type, bool fahrenheit, string hote)
+{
+    double[] etiquettes; string unite = "", icone = "";
+    switch (type)
+    {
+        case "temperature":
+            etiquettes = new double[] { -20, -10, 0, 10, 20, 30, 40 };
+            if (fahrenheit) etiquettes = etiquettes.Select(c => Math.Round(c * 9 / 5 + 32)).ToArray();
+            unite = fahrenheit ? "F" : "C"; break;
+        case "precipitation": etiquettes = new double[] { 0.2, 1, 4, 10 }; unite = "mm/h"; icone = "rain"; break;
+        case "clouds": etiquettes = new double[] { 0, 25, 50, 75, 100 }; break;
+        default: return null;
+    }
+    var labels = new JsonArray();
+    foreach (var e in etiquettes) labels.Add(e);
+    return new JsonArray(new JsonObject
+    {
+        ["LegendUrl"] = "http://" + hote + "/cartes/legende-" + type + ".png",
+        ["LegendHeight"] = hauteurLegende.ToString(), ["LegendWidth"] = largeurLegende.ToString(),
+        ["StartOffset"] = debutLegende.ToString(), ["EndOffset"] = finLegende.ToString(),
+        ["Padding"] = "20", ["Glyph"] = icone, ["LegendUnit"] = unite, ["Layout"] = "1",
+        ["LegendLabels"] = labels
+    });
+}
+
 // Une fois fabriquees, les images d'une region sont gardees 30 minutes
 var animations = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime quand, JsonObject reponse)>();
 // Grille de points Open-Meteo de chaque region (les 3 informations d'un coup), gardee 30 minutes
@@ -866,8 +923,17 @@ app.MapGet("/weatherService.svc/MapsResponse", async (HttpRequest req) =>
         return Results.NotFound();
 
     string cle = region + "-" + type;
+    bool enF = req.Query["unit"].ToString().ToUpper() == "F";
+    // Ajoute la legende (selon l'unite C/F) a une reponse avant de l'envoyer
+    string AvecLegende(JsonObject r)
+    {
+        var copie = (JsonObject)r.DeepClone();
+        var leg = Legende(type, enF, req.Host.ToString());
+        if (leg != null) copie["LegendDataList"] = leg;
+        return copie.ToJsonString();
+    }
     if (animations.TryGetValue(cle, out var deja) && DateTime.UtcNow - deja.quand < TimeSpan.FromMinutes(30))
-        return Results.Text(deja.reponse.ToJsonString(), "application/json");
+        return Results.Text(AvecLegende(deja.reponse), "application/json");
 
     if (type == "radar")
     {
@@ -896,7 +962,10 @@ app.MapGet("/weatherService.svc/MapsResponse", async (HttpRequest req) =>
             Console.WriteLine(">>> NOAA radar " + instant.ToString("HH:mm", ci) + " UTC : " + (int)repRad.StatusCode + ", " + typeRad + ", " + octetsRad.Length + " octets");
             if (!typeRad.StartsWith("image/")) continue;
             string nomRad = cle + "-" + tamponRad + "-" + n + ".png";
-            cartes[nomRad] = octetsRad;
+            // On reecrit l'image avec notre propre generateur de PNG (format simple que l'app accepte, comme pour le satellite)
+            var propre = NoirEnTransparent(octetsRad);
+            Console.WriteLine(">>>   reecriture du PNG : " + (propre != null ? "ok" : "format non pris en charge, image d'origine gardee"));
+            cartes[nomRad] = propre ?? octetsRad;
             imagesRad.Add(new JsonObject { ["ImageUrl"] = "http://" + req.Host + "/cartes/" + nomRad, ["SnapTime"] = instant.ToString("MMddyyHHmmss", ci) });
         }
         foreach (var vieux in cartes.Keys.Where(k => k.StartsWith(cle + "-") && !k.Contains("-" + tamponRad + "-")).ToList()) cartes.TryRemove(vieux, out _);
@@ -1040,7 +1109,50 @@ app.MapGet("/weatherService.svc/MapsResponse", async (HttpRequest req) =>
     };
     animations[cle] = (DateTime.UtcNow, reponse);
     Console.WriteLine(">>> " + images.Count + " images fabriquees (" + nx + " x " + ny + " points, " + largeur + " x " + hauteur + " px)");
-    return Results.Text(reponse.ToJsonString(), "application/json");
+    return Results.Text(AvecLegende(reponse), "application/json");
+});
+
+// ===== Vignettes des stations de ski (ecran d'accueil et page Lieux) =====
+async Task<IResult> VignetteSki(HttpRequest req)
+{
+    var ci = CultureInfo.InvariantCulture;
+    var s = await StationParId(req.Query["id"].ToString());
+    if (s == null) return Results.NotFound();
+    string unit = req.Query["unit"].ToString().ToUpper() == "F" ? "F" : "C";
+    bool francais = req.Query["lang"].ToString().StartsWith("fr", StringComparison.OrdinalIgnoreCase);
+    Console.WriteLine(">>> Vignette de la station " + (string)s["nom"]!);
+    return await VignettePour(((double)s["lat"]!).ToString(ci), ((double)s["lon"]!).ToString(ci), unit, (string)s["nom"]!, francais);
+}
+app.MapGet("/SkiBeachService.svc/SkiLiveTileV2", async (HttpRequest req) => await VignetteSki(req));
+app.MapGet("/SkiBeachService.svc/SkiPinnedTileV2", async (HttpRequest req) => await VignetteSki(req));
+app.MapGet("/SkiBeachService.svc/SkiBadge", () => Results.Text("<badge value=\"none\"/>", "application/xml"));
+
+// Petite tuile d'une station dans la page "Lieux" (format JSON)
+app.MapGet("/SkiBeachService.svc/SkiPlacesTile", async (HttpRequest req) =>
+{
+    var ci = CultureInfo.InvariantCulture;
+    var s = await StationParId(req.Query["id"].ToString());
+    if (s == null) return Results.NotFound();
+    bool fahrenheit = req.Query["unit"].ToString().ToUpper() == "F";
+    string url = "https://api.open-meteo.com/v1/forecast?latitude=" + ((double)s["lat"]!).ToString(ci) + "&longitude=" + ((double)s["lon"]!).ToString(ci)
+        + "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&hourly=snowfall&past_hours=24&forecast_hours=0"
+        + "&forecast_days=1&timezone=auto" + (fahrenheit ? "&temperature_unit=fahrenheit" : "");
+    using var http = new HttpClient();
+    JsonNode om = JsonNode.Parse(await http.GetStringAsync(url))!;
+    double neige = 0;
+    foreach (var v in om["hourly"]!["snowfall"]!.AsArray()) neige += (double?)v ?? 0;
+    if (fahrenheit) neige /= 2.54;
+    var (icone, cle) = Ciel((int?)om["current"]!["weather_code"] ?? 3, ((int?)om["current"]!["is_day"] ?? 1) == 1);
+    var tuile = new JsonObject
+    {
+        ["unit"] = fahrenheit ? "F" : "C", ["ns"] = Math.Round(neige),
+        ["tmp"] = Math.Round((double?)om["current"]!["temperature_2m"] ?? 0),
+        ["th"] = Math.Round((double?)om["daily"]!["temperature_2m_max"]![0] ?? 0),
+        ["tl"] = Math.Round((double?)om["daily"]!["temperature_2m_min"]![0] ?? 0),
+        ["img"] = new JsonObject { ["u"] = "/images/skycodes/89x89/" + icone + ".png" },
+        ["pc"] = cle
+    };
+    return Results.Text(tuile.ToJsonString(), "application/json");
 });
 
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
@@ -1141,6 +1253,12 @@ static async Task<IResult> Vignette(HttpRequest req)
     string ville = req.Query["city"].ToString().Split(',')[0].Trim();
     bool francais = req.Query["lang"].ToString().StartsWith("fr", StringComparison.OrdinalIgnoreCase);
     Console.WriteLine(">>> Vignette demandee pour " + ville + " (" + lat + ", " + lon + ")");
+    return await VignettePour(lat, lon, unit, ville, francais);
+}
+
+// Fabrique la vignette dynamique (XML) d'un lieu : sert aux villes et aux stations de ski
+static async Task<IResult> VignettePour(string lat, string lon, string unit, string ville, bool francais)
+{
 
     string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
         + "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1";
@@ -1362,9 +1480,10 @@ static byte[]? NoirEnTransparent(byte[] fichier)
             else if (type == "IEND") break;
             pos += 12 + taille;
         }
-        if (profondeur != 8) return null;
         int canaux = typeCouleur switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 0 };
         if (canaux == 0) return null;
+        // 8 bits par couleur ; ou palette de 1, 2 ou 4 bits par pixel (plusieurs pixels par octet)
+        if (!(profondeur == 8 || (typeCouleur == 3 && (profondeur == 1 || profondeur == 2 || profondeur == 4)))) return null;
 
         // Decompression (zlib) puis annulation des "filtres" PNG ligne par ligne
         donnees.Position = 0;
@@ -1372,7 +1491,8 @@ static byte[]? NoirEnTransparent(byte[] fichier)
         using var brut = new MemoryStream();
         z.CopyTo(brut);
         byte[] b = brut.ToArray();
-        int ligne = largeur * canaux;
+        int ligne = (largeur * canaux * profondeur + 7) / 8;     // octets par ligne
+        int bpp = Math.Max(1, canaux * profondeur / 8);          // octets par pixel (pour les filtres)
         var pixels = new byte[hauteur * ligne];
         for (int y = 0; y < hauteur; y++)
         {
@@ -1380,9 +1500,9 @@ static byte[]? NoirEnTransparent(byte[] fichier)
             for (int x = 0; x < ligne; x++)
             {
                 int v = b[y * (ligne + 1) + 1 + x];
-                int a = x >= canaux ? pixels[y * ligne + x - canaux] : 0;              // pixel de gauche
+                int a = x >= bpp ? pixels[y * ligne + x - bpp] : 0;                    // pixel de gauche
                 int h = y > 0 ? pixels[(y - 1) * ligne + x] : 0;                       // pixel du dessus
-                int c = (x >= canaux && y > 0) ? pixels[(y - 1) * ligne + x - canaux] : 0; // en haut a gauche
+                int c = (x >= bpp && y > 0) ? pixels[(y - 1) * ligne + x - bpp] : 0;   // en haut a gauche
                 int ajout = filtre switch
                 {
                     1 => a, 2 => h, 3 => (a + h) / 2,
@@ -1391,6 +1511,21 @@ static byte[]? NoirEnTransparent(byte[] fichier)
                 };
                 pixels[y * ligne + x] = (byte)(v + ajout);
             }
+        }
+
+        // Palette de moins de 8 bits : on "deplie" les pixels (un octet par pixel)
+        if (profondeur < 8)
+        {
+            var deplie = new byte[largeur * hauteur];
+            int parOctet = 8 / profondeur, masque = (1 << profondeur) - 1;
+            for (int y = 0; y < hauteur; y++)
+                for (int x = 0; x < largeur; x++)
+                {
+                    int octet = pixels[y * ligne + x / parOctet];
+                    int decalage = 8 - profondeur * (x % parOctet + 1);
+                    deplie[y * largeur + x] = (byte)((octet >> decalage) & masque);
+                }
+            pixels = deplie;
         }
 
         // Conversion en RGBA, noir -> transparent
