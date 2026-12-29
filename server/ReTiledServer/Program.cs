@@ -476,12 +476,13 @@ async Task<List<JsonObject>> StationsProches(double lat, double lon, int combien
             if (nom == "" || centre == null || !noms.Add(nom)) continue; // une seule fois chaque nom
             double la = (double)centre["lat"]!, lo = (double)centre["lon"]!;
             string id = "osm" + ((string)e["type"]!)[0] + (long)e["id"]!; // ex : "osmw123456"
-            var station = new JsonObject
+            // Si on connait deja la station, on garde la meme fiche (elle peut contenir le pays deja trouve)
+            if (!stationsSki.TryGetValue(id, out var station))
             {
-                ["id"] = id, ["nom"] = nom, ["lat"] = Math.Round(la, 4), ["lon"] = Math.Round(lo, 4),
-                ["distance"] = DistanceKm(lat, lon, la, lo)
-            };
-            stationsSki[id] = station;
+                station = new JsonObject { ["id"] = id, ["nom"] = nom, ["lat"] = Math.Round(la, 4), ["lon"] = Math.Round(lo, 4) };
+                stationsSki[id] = station;
+            }
+            station["distance"] = DistanceKm(lat, lon, la, lo);
             trouvees.Add(station);
         }
         if (trouvees.Count >= combien) break;
@@ -531,7 +532,7 @@ app.MapGet("/SkiBeachService.svc/NearbyResorts", async (HttpRequest req) =>
             ["loc"] = new JsonObject
             {
                 ["la"] = (double)stations[i]["lat"]!, ["lo"] = (double)stations[i]["lon"]!,
-                ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = "", ["cc"] = ""
+                ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = NomDuPays(await PaysDeLaStation(stations[i])), ["cc"] = (string?)stations[i]["pays"] ?? ""
             },
             ["ns"] = Math.Round(ns)
         });
@@ -697,6 +698,47 @@ app.MapGet("/SkiBeachService.svc/ECVResortsWeather", (HttpRequest req) =>
 });
 
 // Retrouve une station par son identifiant (memoire du serveur, sinon on redemande a OpenStreetMap)
+// Pays d'une station (code ISO a 2 lettres), demande une seule fois a OpenStreetMap puis garde en memoire.
+// L'app en a besoin pour le titre de la page : sans pays, elle affiche "Nom, , ".
+async Task<string> PaysDeLaStation(JsonObject s)
+{
+    if (s["pays"] is JsonNode deja) return (string)deja!;
+    string cc = "";
+    try
+    {
+        var ci = CultureInfo.InvariantCulture;
+        using var http = new HttpClient();
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("ReTiledServer/1.0 (+https://github.com/microdows/blue-retiled)");
+        string requete = "[out:json][timeout:25];is_in(" + ((double)s["lat"]!).ToString(ci) + "," + ((double)s["lon"]!).ToString(ci)
+            + ")->.a;area.a[\"ISO3166-1\"][\"admin_level\"=\"2\"];out tags;";
+        // OpenStreetMap refuse parfois si on demande trop vite (erreur 429) : on attend un peu et on reessaie
+        for (int essai = 1; essai <= 3 && cc == ""; essai++)
+        {
+            var rep = await http.PostAsync("https://overpass-api.de/api/interpreter",
+                new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = requete }));
+            if (rep.IsSuccessStatusCode)
+            {
+                var e = JsonNode.Parse(await rep.Content.ReadAsStringAsync())!["elements"]!.AsArray().FirstOrDefault();
+                cc = (string?)e?["tags"]?["ISO3166-1"] ?? "";
+                break;
+            }
+            Console.WriteLine(">>>   OpenStreetMap a repondu " + (int)rep.StatusCode + " (essai " + essai + "/3)");
+            await Task.Delay(2000 * essai);
+        }
+    }
+    catch { }
+    if (cc != "") s["pays"] = cc; // on ne garde que si on a trouve (sinon on reessaiera plus tard)
+    Console.WriteLine(">>> Pays de " + (string)s["nom"]! + " : " + (cc == "" ? "inconnu" : cc));
+    return cc;
+}
+
+// Nom du pays a afficher a partir du code ISO (ex : "FR" -> "France")
+string NomDuPays(string cc)
+{
+    if (cc == "") return "";
+    try { return new RegionInfo(cc).DisplayName; } catch { return cc; }
+}
+
 async Task<JsonObject?> StationParId(string id)
 {
     if (stationsSki.TryGetValue(id, out var connue)) return connue;
@@ -790,16 +832,19 @@ app.MapGet("/SkiBeachService.svc/Resort", async (HttpRequest req) =>
 
     string fond = "http://" + req.Host + "/backgrounds/snow.jpg";
     double altitude = (double?)om["elevation"] ?? 0;
+    string pays = await PaysDeLaStation(s);
+    // En texte : si on envoie le nombre 0, l'app le prend pour "pas de donnee" et affiche "Non numerique"
+    string neigeFraiche = Math.Round(neige24 * conv).ToString(ci), enneigement = Math.Round(hauteur * conv).ToString(ci);
     var reponse = new JsonObject
     {
         ["id"] = id, ["unit"] = fahrenheit ? "F" : "C", ["AlertsCount"] = 0, ["IsHourlyForecastByDayAvailable"] = false,
-        ["loc"] = new JsonObject { ["nm"] = (string)s["nom"]!, ["ct"] = (string)s["nom"]!, ["co"] = "", ["la"] = lat, ["lo"] = lon },
+        ["loc"] = new JsonObject { ["nm"] = (string)s["nom"]!, ["ct"] = (string)s["nom"]!, ["st"] = "", ["co"] = NomDuPays(pays), ["cc"] = pays, ["la"] = lat, ["lo"] = lon },
         ["attr"] = new JsonObject { ["text"] = "OpenStreetMap / Open-Meteo", ["link"] = "https://www.openstreetmap.org/copyright" },
         ["heroData"] = new JsonObject
         {
             ["hrImg"] = new JsonObject { ["u"] = fond, ["w"] = 1920, ["h"] = 1440, ["ancr"] = "Left", ["attr"] = "", ["cptn"] = "" },
             ["lwResHrImg"] = new JsonObject { ["u"] = fond, ["w"] = 1920, ["h"] = 1440 },
-            ["frsSnw"] = Math.Round(neige24 * conv), ["bsDpth"] = Math.Round(hauteur * conv),
+            ["frsSnw"] = neigeFraiche, ["bsDpth"] = enneigement,
             ["cc"] = new JsonObject { ["temp"] = Math.Round((double?)cur["temperature_2m"] ?? 0), ["cptn"] = cleAct },
             ["tImg"] = new JsonObject { ["u"] = "/images/skycodes/89x89/" + iconeAct + ".png" },
             ["frcsts"] = frcsts
@@ -808,7 +853,7 @@ app.MapGet("/SkiBeachService.svc/Resort", async (HttpRequest req) =>
         {
             // Altitude du point donnee par Open-Meteo (approximative : on ne connait pas le bas et le haut des pistes)
             ["intrDt"] = new JsonObject { ["elvBs"] = altitude, ["elvTp"] = altitude, ["vDrp"] = 0, ["web"] = (string?)s["site"] },
-            ["snwDt"] = new JsonObject { ["frsSnw"] = Math.Round(neige24 * conv), ["bsDpth"] = Math.Round(hauteur * conv) }
+            ["snwDt"] = new JsonObject { ["frsSnw"] = neigeFraiche, ["bsDpth"] = enneigement }
         },
         ["dly"] = new JsonObject { ["Provider"] = "Open-Meteo", ["DailyConditions"] = jours },
         ["hrly"] = new JsonObject { ["Provid"] = "Open-Meteo", ["Hrly"] = heures }
@@ -832,7 +877,7 @@ app.MapGet("/SkiBeachService.svc/NearbyResortsById", async (HttpRequest req) =>
             {
                 ["id"] = (string)stations[i]["id"]!,
                 ["loc"] = new JsonObject { ["la"] = (double)stations[i]["lat"]!, ["lo"] = (double)stations[i]["lon"]!,
-                    ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = "", ["cc"] = "" },
+                    ["nm"] = (string)stations[i]["nom"]!, ["st"] = "", ["co"] = NomDuPays(await PaysDeLaStation(stations[i])), ["cc"] = (string?)stations[i]["pays"] ?? "" },
                 ["ns"] = Math.Round(fahrenheit ? neige[i] / 2.54 : neige[i])
             });
     }
