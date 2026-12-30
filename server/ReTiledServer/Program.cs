@@ -1975,7 +1975,7 @@ app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
     JsonArray BlocsDeLaLigue()
     {
         var blocs = new JsonArray { Bloc("LeagueNews", "news", fr ? "Actualités" : "News") };
-        if (codesFootballData.ContainsKey(ligue) || codesOpenLiga.ContainsKey(ligue))
+        if (codesFootballData.ContainsKey(ligue) || codesOpenLiga.ContainsKey(ligue) || ligue == "formulaone")
         {
             blocs.Add(BlocListe("schedule", fr ? "Calendrier" : "Schedule", "retiled/sports/calendrier/" + ligue));
             blocs.Add(BlocListe("standings", fr ? "Classement" : "Standings", "retiled/sports/classement/" + ligue));
@@ -2259,6 +2259,26 @@ app.MapGet("/retiled/sports/logo", async (string u) =>
 // saison OpenLigaDB = annee de debut (2026 pour 2026/27, qui commence en aout)
 string SaisonOpenLiga() => (DateTime.UtcNow.Month >= 7 ? DateTime.UtcNow.Year : DateTime.UtcNow.Year - 1).ToString();
 
+// ---------- Jolpica (F1, successeur d'Ergast) : sans cle, 500 demandes / heure -> cache 30 min ----------
+var cacheJolpica = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Quand, JsonNode? Donnees)>();
+async Task<JsonNode?> DemanderJolpica(string chemin)
+{
+    if (cacheJolpica.TryGetValue(chemin, out var deja) && DateTime.UtcNow - deja.Quand < TimeSpan.FromMinutes(30))
+        return deja.Donnees;
+    try
+    {
+        var donnees = JsonNode.Parse(await clientFlux.GetStringAsync("https://api.jolpi.ca/ergast/f1/" + chemin));
+        Console.WriteLine(">>>   Jolpica " + chemin + " : ok");
+        cacheJolpica[chemin] = (DateTime.UtcNow, donnees);
+        return donnees;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine(">>>   Jolpica " + chemin + " : erreur " + ex.Message);
+        return deja.Donnees;
+    }
+}
+
 // ---------- Tableaux dessines par le JS de l'app (ListControl) ----------
 // Une ligne = ViewItemSchema de type "InlinedItemsTile" dont Data = InlinedItemsSchema (liste de cases).
 // Types de case connus du JS : Position, TeamNameWithImage, TeamName, Num2X, Num3X, TeamPoints, Text2X, Text3X...
@@ -2296,6 +2316,26 @@ app.MapGet("/retiled/sports/classement/{ligue}", async (string ligue, HttpReques
     bool fr = req.Query["mkt"].ToString().ToLower().StartsWith("fr");
     Console.WriteLine(">>> Sport : tableau classement de " + ligue);
     var lignes = new List<(string, string[], string[])>();
+    if (ligue == "formulaone")
+    {
+        // Pos | Pilote | Ecurie | Victoires | Pts
+        var donnees = await DemanderJolpica("current/driverStandings.json");
+        var liste = donnees?["MRData"]?["StandingsTable"]?["StandingsLists"]?.AsArray().FirstOrDefault()?["DriverStandings"]?.AsArray();
+        foreach (var d in liste ?? new JsonArray())
+        {
+            if (d == null) continue;
+            var pilote = d["Driver"];
+            lignes.Add((pilote?["driverId"]?.ToString() ?? "",
+                new[] { d["position"]?.ToString() ?? "", ((string?)pilote?["givenName"] + " " + (string?)pilote?["familyName"]).Trim(),
+                        (string?)d["Constructors"]?.AsArray().FirstOrDefault()?["name"] ?? "", d["wins"]?.ToString() ?? "", d["points"]?.ToString() ?? "" },
+                new[] { "", "", "", "", "" }));
+        }
+        Console.WriteLine(">>>   " + lignes.Count + " lignes");
+        return Results.Text(ReponseTableau(ligue,
+            new[] { "Position", "PlayerName", "TeamName", "Num2X", "TeamPoints" },
+            fr ? new[] { "", "Pilote", "Écurie", "Vict.", "Pts" } : new[] { "", "Driver", "Team", "Wins", "Pts" },
+            lignes), "application/json");
+    }
     if (codesFootballData.TryGetValue(ligue, out var code))
     {
         var donnees = await DemanderFootballData("competitions/" + code + "/standings");
@@ -2339,6 +2379,38 @@ app.MapGet("/retiled/sports/calendrier/{ligue}", async (string ligue, HttpReques
     string fuseau = req.Query["timezone"].ToString();
     Console.WriteLine(">>> Sport : tableau calendrier de " + ligue);
     var lignes = new List<(string, string[], string[])>();
+    if (ligue == "formulaone")
+    {
+        // Date | Grand Prix | Lieu | Vainqueur (toute la saison)
+        var courses = await DemanderJolpica("current.json");
+        var vainqueurs = await DemanderJolpica("current/results/1.json");
+        var parManche = new Dictionary<string, string>();
+        foreach (var r in vainqueurs?["MRData"]?["RaceTable"]?["Races"]?.AsArray() ?? new JsonArray())
+        {
+            var p = r?["Results"]?.AsArray().FirstOrDefault()?["Driver"];
+            if (r != null && p != null) parManche[r["round"]?.ToString() ?? ""] = ((string?)p["givenName"] + " " + (string?)p["familyName"]).Trim();
+        }
+        foreach (var r in courses?["MRData"]?["RaceTable"]?["Races"]?.AsArray() ?? new JsonArray())
+        {
+            if (r == null) continue;
+            string date = (string?)r["date"] ?? "";
+            string heure = (string?)r["time"] ?? "00:00:00Z";
+            string quandTexte = date;
+            if (DateTime.TryParse(date + "T" + heure, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var quand))
+                quandTexte = HeureLocale(quand, fuseau).ToString(fr ? "ddd d MMM" : "ddd MMM d", culture);
+            var lieu = r["Circuit"]?["Location"];
+            string manche = r["round"]?.ToString() ?? "";
+            lignes.Add((manche,
+                new[] { quandTexte, (string?)r["raceName"] ?? "", ((string?)lieu?["locality"] + ", " + (string?)lieu?["country"]).Trim(' ', ','),
+                        parManche.TryGetValue(manche, out var v) ? v : "" },
+                new[] { "", "", "", "" }));
+        }
+        Console.WriteLine(">>>   " + lignes.Count + " lignes");
+        return Results.Text(ReponseTableau(ligue,
+            new[] { "Text3X", "TournamentName", "Text4X", "PlayerName" },
+            fr ? new[] { "Date", "Grand Prix", "Lieu", "Vainqueur" } : new[] { "Date", "Grand Prix", "Location", "Winner" },
+            lignes), "application/json");
+    }
     if (codesFootballData.TryGetValue(ligue, out var code))
     {
         string du = DateTime.UtcNow.AddDays(-10).ToString("yyyy-MM-dd"), au = DateTime.UtcNow.AddDays(20).ToString("yyyy-MM-dd");
