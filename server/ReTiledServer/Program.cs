@@ -1743,6 +1743,13 @@ List<string> FluxSport(string marche) => RubriquesDuMarche(marche)
     ("tennis_intl", "Tennis", "Tennis", "tennis"),
     ("cycling_tdf", "Tour de France", "Tour de France", "cycling"),
 };
+// nom de ligue de l'app -> code de competition football-data.org
+var codesFootballData = new Dictionary<string, string>
+{
+    ["fran"] = "FL1", ["epl"] = "PL", ["liga"] = "PD", ["seri"] = "SA", ["soccer_chlg"] = "CL"
+};
+// nom de ligue de l'app -> code OpenLigaDB (Bundesliga)
+var codesOpenLiga = new Dictionary<string, string> { ["bund"] = "bl1" };
 (string Sport, string Fr, string En)[] sportsNoms =
 {
     ("soccer", "Football", "Soccer"), ("racing", "Sport automobile", "Motorsport"), ("basketball", "Basket", "Basketball"),
@@ -1964,6 +1971,24 @@ app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
     string nom = info.Nom == null ? ligue : (fr ? info.Fr : info.En);
     Console.WriteLine(">>> Sport : page de la ligue " + ligue + " (" + marche + ")");
     JsonObject Bloc(string type, string id, string titre) => BlocSport(type, id, titre);
+    // calendrier et classement seulement pour les ligues qui ont une source (sinon le bloc serait en erreur)
+    JsonArray BlocsDeLaLigue()
+    {
+        var blocs = new JsonArray { Bloc("LeagueNews", "news", fr ? "Actualités" : "News") };
+        if (codesFootballData.ContainsKey(ligue) || codesOpenLiga.ContainsKey(ligue))
+        {
+            blocs.Add(BlocListe("schedule", fr ? "Calendrier" : "Schedule", "retiled/sports/calendrier/" + ligue));
+            blocs.Add(BlocListe("standings", fr ? "Classement" : "Standings", "retiled/sports/classement/" + ligue));
+        }
+        return blocs;
+    }
+    // bloc generique (ListCluster) : l'app appelle http://{serveur}/{adresse}?mkt=... et le JS dessine le tableau
+    JsonObject BlocListe(string id, string titre, string adresse)
+    {
+        var b = BlocSport("ListCluster", id, titre);
+        b["RequestEndpoint"] = adresse;
+        return b;
+    }
     string maintenant = DateTime.UtcNow.ToString("o");
     var reponse = new JsonObject
     {
@@ -1981,12 +2006,7 @@ app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
                     ["__type"] = "PageSchema:#Microsoft.AppEx.Sports.Schemas.Common",
                     ["Title"] = nom, ["Status"] = "success", ["SportsType"] = info.Sport ?? "", ["InstId"] = "",
                     ["EntityData"] = new JsonObject { ["EntityType"] = "League", ["EntityId"] = ligue, ["EntityDisplayName"] = nom },
-                    ["Clusters"] = new JsonArray
-                    {
-                        Bloc("LeagueNews", "news", fr ? "Actualités" : "News"),
-                        Bloc("LeagueScheduleTable", "schedule", fr ? "Calendrier" : "Schedule"),
-                        Bloc("TeamStandingsTable", "standings", fr ? "Classement" : "Standings")
-                    }
+                    ["Clusters"] = BlocsDeLaLigue()
                 }
             }
         }
@@ -2005,11 +2025,6 @@ try
 catch { }
 Console.WriteLine(">>> Sport : cle football-data.org " + (string.IsNullOrWhiteSpace(cleFootballData) ? "ABSENTE" : "presente"));
 
-// nom de ligue de l'app -> code de competition football-data.org
-var codesFootballData = new Dictionary<string, string>
-{
-    ["fran"] = "FL1", ["epl"] = "PL", ["liga"] = "PD", ["seri"] = "SA", ["soccer_chlg"] = "CL"
-};
 var cacheFootballData = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Quand, JsonNode? Donnees)>();
 var verrouFootballData = new SemaphoreSlim(1, 1);
 DateTime derniereDemandeFootballData = DateTime.MinValue;
@@ -2191,6 +2206,184 @@ async Task<IResult> ClassementLigue(string ligue, HttpRequest req)
 }
 app.MapGet("/LeagueV1.svc/LeagueStandings/{ligue}/", (string ligue, HttpRequest req) => ClassementLigue(ligue, req));
 app.MapGet("/LeagueV1.svc/TeamStandings/{ligue}/", (string ligue, HttpRequest req) => ClassementLigue(ligue, req));
+// ---------- OpenLigaDB (Bundesliga) : sans cle, donnees ODbL (c) contributeurs OpenLigaDB ----------
+var cacheOpenLiga = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Quand, JsonNode? Donnees)>();
+async Task<JsonNode?> DemanderOpenLiga(string chemin)
+{
+    if (cacheOpenLiga.TryGetValue(chemin, out var deja) && DateTime.UtcNow - deja.Quand < TimeSpan.FromMinutes(10))
+        return deja.Donnees;
+    try
+    {
+        var donnees = JsonNode.Parse(await clientFlux.GetStringAsync("https://api.openligadb.de/" + chemin));
+        Console.WriteLine(">>>   OpenLigaDB " + chemin + " : ok");
+        cacheOpenLiga[chemin] = (DateTime.UtcNow, donnees);
+        return donnees;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine(">>>   OpenLigaDB " + chemin + " : erreur " + ex.Message);
+        return deja.Donnees;
+    }
+}
+// Les logos OpenLigaDB viennent de Wikimedia, qui refuse une partie des demandes faites directement par l'app.
+// Le serveur va donc les chercher lui-meme (User-Agent correct, gardes en memoire) via /retiled/sports/logo.
+// SVG -> miniature PNG 60 px de Wikimedia (60 = une des tailles standard acceptees, sinon erreur 400).
+string LogoAffichable(string? url, HttpRequest req)
+{
+    if (string.IsNullOrEmpty(url)) return "";
+    var m = System.Text.RegularExpressions.Regex.Match(url, @"^(https?://upload\.wikimedia\.org/wikipedia/[^/]+)/([0-9a-f])/([0-9a-f]{2})/([^/]+\.svg)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    if (m.Success)
+        url = m.Groups[1].Value + "/thumb/" + m.Groups[2].Value + "/" + m.Groups[3].Value + "/" + m.Groups[4].Value + "/60px-" + m.Groups[4].Value + ".png";
+    if (!url.StartsWith("https://upload.wikimedia.org/", StringComparison.OrdinalIgnoreCase)) return url;
+    return "http://" + req.Host.Value + "/retiled/sports/logo?u=" + Uri.EscapeDataString(url);
+}
+var cacheLogos = new System.Collections.Concurrent.ConcurrentDictionary<string, (byte[] Octets, string Type)>();
+app.MapGet("/retiled/sports/logo", async (string u) =>
+{
+    // seulement des images de Wikimedia (pas un relais ouvert vers n'importe quel site)
+    if (!Uri.TryCreate(u, UriKind.Absolute, out var adresse) || adresse.Scheme != "https" || adresse.Host != "upload.wikimedia.org")
+        return Results.BadRequest();
+    if (!cacheLogos.TryGetValue(u, out var logo))
+    {
+        try
+        {
+            using var rep = await clientFlux.GetAsync(adresse);
+            if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>>   logo " + (int)rep.StatusCode + " : " + u); return Results.NotFound(); }
+            logo = (await rep.Content.ReadAsByteArrayAsync(), rep.Content.Headers.ContentType?.MediaType ?? "image/png");
+            cacheLogos[u] = logo;
+        }
+        catch (Exception ex) { Console.WriteLine(">>>   logo erreur " + ex.Message); return Results.NotFound(); }
+    }
+    return Results.Bytes(logo.Octets, logo.Type);
+});
+// saison OpenLigaDB = annee de debut (2026 pour 2026/27, qui commence en aout)
+string SaisonOpenLiga() => (DateTime.UtcNow.Month >= 7 ? DateTime.UtcNow.Year : DateTime.UtcNow.Year - 1).ToString();
+
+// ---------- Tableaux dessines par le JS de l'app (ListControl) ----------
+// Une ligne = ViewItemSchema de type "InlinedItemsTile" dont Data = InlinedItemsSchema (liste de cases).
+// Types de case connus du JS : Position, TeamNameWithImage, TeamName, Num2X, Num3X, TeamPoints, Text2X, Text3X...
+JsonObject Cases(IEnumerable<(string Type, string Texte, string Image)> cases) => new JsonObject
+{
+    ["__type"] = "InlinedItemsSchema:#Microsoft.AppEx.Sports.Schemas.Controls",
+    ["Entries"] = new JsonArray(cases.Select(c => (JsonNode)new JsonObject
+        { ["Type"] = c.Type, ["Text"] = c.Texte, ["Image"] = c.Image, ["Width"] = "" }).ToArray())
+};
+string ReponseTableau(string ligue, string[] typesColonnes, string[] titres, List<(string Id, string[] Textes, string[] Images)> lignes)
+{
+    var enTete = new JsonObject
+    {
+        ["Type"] = "InlinedItemsHeaderTile", ["Id"] = "header", ["IsGroupHeader"] = false, ["IsStickyHeader"] = false,
+        ["Data"] = Cases(titres.Select((t, i) => (typesColonnes[i], t, ""))), ["ClickTarget"] = ""
+    };
+    var elements = new JsonArray(lignes.Select(l => (JsonNode)new JsonObject
+    {
+        ["__type"] = "ViewItemSchema:#Microsoft.AppEx.Sports.Schemas.Controls",
+        ["Type"] = "InlinedItemsTile", ["ClickTarget"] = "", ["Id"] = l.Id,
+        ["Data"] = Cases(l.Textes.Select((t, i) => (typesColonnes[i], t, l.Images[i])))
+    }).ToArray());
+    var contenu = new JsonObject
+    {
+        ["__type"] = "ListControlSchema:#Microsoft.AppEx.Sports.Schemas.Controls",
+        ["Type"] = "ListControl", ["UiOptions"] = new JsonArray(), ["TitleText"] = "", ["FooterText"] = "",
+        ["ItemsList"] = elements, ["TabsList"] = new JsonArray(), ["Header"] = enTete, ["ViewMeta"] = new JsonArray()
+    };
+    return ReponseLigue("ListCluster", ligue, contenu);
+}
+
+// Classement : Pos | Equipe (avec logo) | J | G | N | P | Diff | Pts
+app.MapGet("/retiled/sports/classement/{ligue}", async (string ligue, HttpRequest req) =>
+{
+    bool fr = req.Query["mkt"].ToString().ToLower().StartsWith("fr");
+    Console.WriteLine(">>> Sport : tableau classement de " + ligue);
+    var lignes = new List<(string, string[], string[])>();
+    if (codesFootballData.TryGetValue(ligue, out var code))
+    {
+        var donnees = await DemanderFootballData("competitions/" + code + "/standings");
+        var classement = donnees?["standings"]?.AsArray().FirstOrDefault(c => (string?)c?["type"] == "TOTAL");
+        foreach (var l in classement?["table"]?.AsArray() ?? new JsonArray())
+        {
+            if (l == null) continue;
+            var e = l["team"];
+            string S(string champ) => l[champ]?.ToString() ?? "";
+            lignes.Add((e?["id"]?.ToString() ?? "",
+                new[] { S("position"), (string?)e?["shortName"] ?? (string?)e?["name"] ?? "", S("playedGames"), S("won"), S("draw"), S("lost"), S("goalDifference"), S("points") },
+                new[] { "", (string?)e?["crest"] ?? "", "", "", "", "", "", "" }));
+        }
+    }
+    else if (codesOpenLiga.TryGetValue(ligue, out var codeOL))
+    {
+        var table = await DemanderOpenLiga("getbltable/" + codeOL + "/" + SaisonOpenLiga());
+        int rang = 0;
+        foreach (var e in table?.AsArray() ?? new JsonArray())
+        {
+            if (e == null) continue;
+            rang++;
+            string S(string champ) => e[champ]?.ToString() ?? "";
+            lignes.Add((S("teamInfoId"),
+                new[] { rang.ToString(), (string?)e["shortName"] ?? (string?)e["teamName"] ?? "", S("matches"), S("won"), S("draw"), S("lost"), S("goalDiff"), S("points") },
+                new[] { "", LogoAffichable((string?)e["teamIconUrl"], req), "", "", "", "", "", "" }));
+        }
+    }
+    Console.WriteLine(">>>   " + lignes.Count + " lignes");
+    return Results.Text(ReponseTableau(ligue,
+        new[] { "Position", "TeamNameWithImage", "Num2X", "Num2X", "Num2X", "Num2X", "Num3X", "TeamPoints" },
+        fr ? new[] { "", "Équipe", "J", "G", "N", "P", "Diff", "Pts" } : new[] { "", "Team", "P", "W", "D", "L", "GD", "Pts" },
+        lignes), "application/json");
+});
+
+// Calendrier : Date | Domicile | Score | Exterieur
+app.MapGet("/retiled/sports/calendrier/{ligue}", async (string ligue, HttpRequest req) =>
+{
+    bool fr = req.Query["mkt"].ToString().ToLower().StartsWith("fr");
+    var culture = new CultureInfo(fr ? "fr-FR" : "en-US");
+    string fuseau = req.Query["timezone"].ToString();
+    Console.WriteLine(">>> Sport : tableau calendrier de " + ligue);
+    var lignes = new List<(string, string[], string[])>();
+    if (codesFootballData.TryGetValue(ligue, out var code))
+    {
+        string du = DateTime.UtcNow.AddDays(-10).ToString("yyyy-MM-dd"), au = DateTime.UtcNow.AddDays(20).ToString("yyyy-MM-dd");
+        var donnees = await DemanderFootballData("competitions/" + code + "/matches?dateFrom=" + du + "&dateTo=" + au);
+        foreach (var m in donnees?["matches"]?.AsArray() ?? new JsonArray())
+        {
+            if (m == null) continue;
+            DateTime quand = DateTime.Parse((string)m["utcDate"]!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
+            string statut = (string?)m["status"] ?? "";
+            bool joue = statut == "FINISHED" || statut == "IN_PLAY" || statut == "PAUSED";
+            string score = joue
+                ? (m["score"]?["fullTime"]?["home"]?.ToString() ?? "-") + " - " + (m["score"]?["fullTime"]?["away"]?.ToString() ?? "-")
+                : HeureLocale(quand, fuseau).ToString(fr ? "HH:mm" : "h:mm tt", culture);
+            string Nom(JsonNode? e) => (string?)e?["shortName"] ?? (string?)e?["name"] ?? "";
+            lignes.Add((m["id"]?.ToString() ?? "",
+                new[] { HeureLocale(quand, fuseau).ToString(fr ? "ddd d MMM" : "ddd MMM d", culture), Nom(m["homeTeam"]), score, Nom(m["awayTeam"]) },
+                new[] { "", (string?)m["homeTeam"]?["crest"] ?? "", "", (string?)m["awayTeam"]?["crest"] ?? "" }));
+        }
+    }
+    else if (codesOpenLiga.TryGetValue(ligue, out var codeOL))
+    {
+        var matchs = await DemanderOpenLiga("getmatchdata/" + codeOL + "/" + SaisonOpenLiga());
+        foreach (var m in matchs?.AsArray() ?? new JsonArray())
+        {
+            if (m == null || m["matchDateTimeUTC"] == null) continue;
+            DateTime quand = DateTime.Parse((string)m["matchDateTimeUTC"]!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
+            if (quand < DateTime.UtcNow.AddDays(-10) || quand > DateTime.UtcNow.AddDays(20)) continue;
+            // resultat final = resultTypeID 2 (sinon le dernier connu)
+            var resultats = m["matchResults"]?.AsArray() ?? new JsonArray();
+            var final = resultats.FirstOrDefault(r => (int?)r?["resultTypeID"] == 2) ?? resultats.LastOrDefault();
+            string score = final != null
+                ? final["pointsTeam1"]?.ToString() + " - " + final["pointsTeam2"]?.ToString()
+                : HeureLocale(quand, fuseau).ToString(fr ? "HH:mm" : "h:mm tt", culture);
+            string Nom(JsonNode? e) => (string?)e?["shortName"] ?? (string?)e?["teamName"] ?? "";
+            lignes.Add((m["matchID"]?.ToString() ?? "",
+                new[] { HeureLocale(quand, fuseau).ToString(fr ? "ddd d MMM" : "ddd MMM d", culture), Nom(m["team1"]), score, Nom(m["team2"]) },
+                new[] { "", LogoAffichable((string?)m["team1"]?["teamIconUrl"], req), "", LogoAffichable((string?)m["team2"]?["teamIconUrl"], req) }));
+        }
+    }
+    Console.WriteLine(">>>   " + lignes.Count + " lignes");
+    return Results.Text(ReponseTableau(ligue,
+        new[] { "Text3X", "TeamNameWithImage", "Text2X", "TeamNameWithImage" },
+        fr ? new[] { "Date", "Domicile", "", "Extérieur" } : new[] { "Date", "Home", "", "Away" },
+        lignes), "application/json");
+});
 // ===================== FIN SPORT =====================
 
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
