@@ -59,7 +59,7 @@ This is an independent fan project. It is not affiliated with, endorsed by or sp
 
 ## Data sources
 
-The ReTiled server (`server/ReTiledServer`) brings the built-in Weather and News apps back to life with free and open data. Thanks to:
+The ReTiled server (`server/ReTiledServer`) brings the built-in Weather, News and Sports apps back to life with free and open data. Thanks to:
 
 | Source | Used for | License / terms |
 |---|---|---|
@@ -67,12 +67,18 @@ The ReTiled server (`server/ReTiledServer`) brings the built-in Weather and News
 | [NASA GIBS](https://www.earthdata.nasa.gov/engage/open-data-services-software/earthdata-developer-portal/gibs-api) | Satellite map (VIIRS / MODIS true color) | No restrictions (open data) |
 | [NOAA / National Weather Service](https://www.weather.gov) | Radar map (MRMS reflectivity, United States only) | Public domain |
 | [OpenStreetMap](https://www.openstreetmap.org/copyright) | Ski resorts (names, locations, websites) and their country | [ODbL](https://opendatacommons.org/licenses/odbl/) — © OpenStreetMap contributors |
+| [football-data.org](https://www.football-data.org) | Football schedules, scores and standings (Ligue 1, Premier League, LaLiga, Serie A, Champions League) | Free tier (non-commercial use) |
+| [OpenLigaDB](https://www.openligadb.de) | Bundesliga schedules, scores and standings | [ODbL](https://opendatacommons.org/licenses/odbl/) — © OpenLigaDB contributors |
+| [Jolpica F1](https://github.com/jolpica/jolpica-f1) | Formula 1 calendar, race winners and driver standings | [Terms of use](https://github.com/jolpica/jolpica-f1/blob/main/TERMS.md) |
+| [BALLDONTLIE](https://www.balldontlie.io) | NBA and NFL games and scores (standings are computed by ReTiled from the results) | Free tier |
 
 We acknowledge the use of imagery provided by services from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS).
 
 Radar images come from NOAA but are processed by ReTiled (resized and re-encoded). They are not an official NOAA or NWS product and must not be used for safety decisions.
 
 **News:** headlines come from the public RSS feeds of each publisher, listed per country in [`server/ReTiledServer/news-sources.json`](server/ReTiledServer/news-sources.json) (for example Le Monde, 20 Minutes, France 24, Blog du Modérateur, Numerama, Frandroid, NPR, The Verge and BBC News). ReTiled only shows what the feed already provides — the title, a short summary, the date and the feed's own picture, loaded directly from the publisher's website — and always links to the original article. Full articles are never copied. All content and trademarks belong to their respective publishers.
+
+**Sports:** news come from the sport section of the same RSS feeds. Club logos are loaded from football-data.org and Wikimedia (through the ReTiled server). All team names, logos and trademarks belong to their respective owners.
 
 **Known limitations (News)**, to be fixed in a later update:
 

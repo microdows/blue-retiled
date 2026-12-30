@@ -1975,7 +1975,7 @@ app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
     JsonArray BlocsDeLaLigue()
     {
         var blocs = new JsonArray { Bloc("LeagueNews", "news", fr ? "Actualités" : "News") };
-        if (codesFootballData.ContainsKey(ligue) || codesOpenLiga.ContainsKey(ligue) || ligue == "formulaone")
+        if (codesFootballData.ContainsKey(ligue) || codesOpenLiga.ContainsKey(ligue) || ligue == "formulaone" || ligue == "nba" || ligue == "nfl")
         {
             blocs.Add(BlocListe("schedule", fr ? "Calendrier" : "Schedule", "retiled/sports/calendrier/" + ligue));
             blocs.Add(BlocListe("standings", fr ? "Classement" : "Standings", "retiled/sports/classement/" + ligue));
@@ -2017,13 +2017,16 @@ app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
 // La cle est dans api-keys.json (jamais sur GitHub, voir .gitignore). On n'affiche jamais la cle dans la console.
 // Offre gratuite : 10 demandes par minute -> cache de 10 minutes + une demande a la fois, espacees de 7 secondes.
 string? cleFootballData = null;
+string? cleBalldontlie = null;
 try
 {
     var cles = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "api-keys.json")));
     cleFootballData = (string?)cles?["footballData"];
+    cleBalldontlie = (string?)cles?["balldontlie"];
 }
 catch { }
 Console.WriteLine(">>> Sport : cle football-data.org " + (string.IsNullOrWhiteSpace(cleFootballData) ? "ABSENTE" : "presente"));
+Console.WriteLine(">>> Sport : cle BALLDONTLIE " + (string.IsNullOrWhiteSpace(cleBalldontlie) ? "ABSENTE" : "presente"));
 
 var cacheFootballData = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Quand, JsonNode? Donnees)>();
 var verrouFootballData = new SemaphoreSlim(1, 1);
@@ -2279,6 +2282,55 @@ async Task<JsonNode?> DemanderJolpica(string chemin)
     }
 }
 
+// ---------- BALLDONTLIE (NBA, NFL) : cle gratuite = equipes, joueurs, matchs (PAS le classement officiel) ----------
+// 5 demandes / minute -> on charge toute la saison EN TACHE DE FOND (au demarrage puis toutes les heures),
+// une demande toutes les 13 s, et on CALCULE le classement a partir des matchs termines.
+var matchsBdl = new System.Collections.Concurrent.ConcurrentDictionary<string, List<JsonNode>>(); // "nba" / "nfl"
+string SaisonUs() => (DateTime.UtcNow.Month >= 8 ? DateTime.UtcNow.Year : DateTime.UtcNow.Year - 1).ToString();
+// filtres = un chargement par filtre, puis on additionne (NBA : saison reguliere + Coupe NBA, sans la presaison)
+async Task ChargerSaisonBdl(string ligue, string chemin, params string[] filtres)
+{
+    var tous = new List<JsonNode>();
+    foreach (var filtre in filtres.Length > 0 ? filtres : new[] { "" })
+    {
+    string? curseur = null;
+    do
+    {
+        string adresse = "https://api.balldontlie.io/" + chemin + "?seasons[]=" + SaisonUs() + "&per_page=100" + filtre + (curseur != null ? "&cursor=" + curseur : "");
+        using var demande = new HttpRequestMessage(HttpMethod.Get, adresse);
+        demande.Headers.TryAddWithoutValidation("Authorization", cleBalldontlie);
+        using var rep = await clientFlux.SendAsync(demande);
+        if (!rep.IsSuccessStatusCode) { Console.WriteLine(">>>   BALLDONTLIE " + ligue + " : " + (int)rep.StatusCode); return; }
+        var page = JsonNode.Parse(await rep.Content.ReadAsStringAsync());
+        foreach (var g in page?["data"]?.AsArray() ?? new JsonArray()) if (g != null) tous.Add(g.DeepClone());
+        curseur = page?["meta"]?["next_cursor"]?.ToString();
+        await Task.Delay(TimeSpan.FromSeconds(13));
+    } while (!string.IsNullOrEmpty(curseur));
+    }
+    matchsBdl[ligue] = tous;
+    Console.WriteLine(">>>   BALLDONTLIE " + ligue + " : " + tous.Count + " matchs de la saison " + SaisonUs() + " charges");
+}
+if (!string.IsNullOrWhiteSpace(cleBalldontlie))
+{
+    _ = Task.Run(async () =>
+    {
+        while (true)
+        {
+            try { await ChargerSaisonBdl("nfl", "nfl/v1/games"); } catch (Exception ex) { Console.WriteLine(">>>   BALLDONTLIE nfl : erreur " + ex.Message); }
+            try { await ChargerSaisonBdl("nba", "v1/games", "&season_type=regular", "&season_type=ist"); } catch (Exception ex) { Console.WriteLine(">>>   BALLDONTLIE nba : erreur " + ex.Message); }
+            await Task.Delay(TimeSpan.FromHours(1));
+        }
+    });
+}
+bool MatchFini(JsonNode m) => (string?)m["status_state"] == "final" || (string?)m["status"] == "Final";
+bool MatchCommence(JsonNode m) => MatchFini(m) || (string?)m["status_state"] == "in_progress";
+DateTime QuandBdl(JsonNode m)
+{
+    // NBA : "datetime" (UTC) ou "date" (jour) ; NFL : "date" (UTC ISO)
+    string? t = (string?)m["datetime"] ?? (string?)m["date"];
+    return DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var d) ? d : DateTime.MinValue;
+}
+
 // ---------- Tableaux dessines par le JS de l'app (ListControl) ----------
 // Une ligne = ViewItemSchema de type "InlinedItemsTile" dont Data = InlinedItemsSchema (liste de cases).
 // Types de case connus du JS : Position, TeamNameWithImage, TeamName, Num2X, Num3X, TeamPoints, Text2X, Text3X...
@@ -2316,6 +2368,37 @@ app.MapGet("/retiled/sports/classement/{ligue}", async (string ligue, HttpReques
     bool fr = req.Query["mkt"].ToString().ToLower().StartsWith("fr");
     Console.WriteLine(">>> Sport : tableau classement de " + ligue);
     var lignes = new List<(string, string[], string[])>();
+    if (ligue == "nba" || ligue == "nfl")
+    {
+        // classement CALCULE a partir des matchs termines : Pos | Equipe | Conf. | V | D | %
+        var bilans = new Dictionary<string, (string Nom, string Conf, int V, int D, int N)>();
+        foreach (var m in matchsBdl.TryGetValue(ligue, out var liste) ? liste : new List<JsonNode>())
+        {
+            if (!MatchFini(m) || ((bool?)m["postseason"] ?? false)) continue;
+            int sd = (int?)m["home_team_score"] ?? 0, se = (int?)m["visitor_team_score"] ?? 0;
+            foreach (var (equipe, pour, contre) in new[] { (m["home_team"], sd, se), (m["visitor_team"], se, sd) })
+            {
+                string id = equipe?["id"]?.ToString() ?? "";
+                if (id == "") continue;
+                (string Nom, string Conf, int V, int D, int N) b = bilans.TryGetValue(id, out var x) ? x : ((string?)equipe?["full_name"] ?? "", (string?)equipe?["conference"] ?? "", 0, 0, 0);
+                if (pour > contre) b.V++; else if (pour < contre) b.D++; else b.N++;
+                bilans[id] = b;
+            }
+        }
+        int rang = 0;
+        foreach (var (id, b) in bilans.OrderByDescending(e => (e.Value.V + 0.5 * e.Value.N) / Math.Max(1, e.Value.V + e.Value.D + e.Value.N)).ThenByDescending(e => e.Value.V))
+        {
+            rang++;
+            double pct = (b.V + 0.5 * b.N) / Math.Max(1, b.V + b.D + b.N);
+            lignes.Add((id, new[] { rang.ToString(), b.Nom, b.Conf, b.V.ToString(), b.D.ToString(), pct.ToString(".000", CultureInfo.InvariantCulture) },
+                new[] { "", "", "", "", "", "" }));
+        }
+        Console.WriteLine(">>>   " + lignes.Count + " lignes (classement calcule)");
+        return Results.Text(ReponseTableau(ligue,
+            new[] { "Position", "TeamFullName", "Text1X", "Num2X", "Num2X", "Num3X" },
+            fr ? new[] { "", "Équipe", "Conf.", "V", "D", "%" } : new[] { "", "Team", "Conf.", "W", "L", "Pct" },
+            lignes), "application/json");
+    }
     if (ligue == "formulaone")
     {
         // Pos | Pilote | Ecurie | Victoires | Pts
@@ -2379,6 +2462,30 @@ app.MapGet("/retiled/sports/calendrier/{ligue}", async (string ligue, HttpReques
     string fuseau = req.Query["timezone"].ToString();
     Console.WriteLine(">>> Sport : tableau calendrier de " + ligue);
     var lignes = new List<(string, string[], string[])>();
+    if (ligue == "nba" || ligue == "nfl")
+    {
+        // Date | Domicile | Score | Exterieur, depuis la saison chargee en fond
+        var debut = DateTime.UtcNow.AddDays(ligue == "nba" ? -2 : -7);
+        var fin = DateTime.UtcNow.AddDays(ligue == "nba" ? 3 : 14);
+        var choisis = (matchsBdl.TryGetValue(ligue, out var liste) ? liste : new List<JsonNode>())
+            .Select(m => (M: m, Quand: QuandBdl(m))).Where(x => x.Quand >= debut && x.Quand <= fin).OrderBy(x => x.Quand);
+        foreach (var (m, quand) in choisis)
+        {
+            bool aHeure = m["datetime"] != null || ligue == "nfl";
+            string score = MatchCommence(m)
+                ? m["home_team_score"]?.ToString() + " - " + m["visitor_team_score"]?.ToString()
+                : (aHeure ? HeureLocale(quand, fuseau).ToString(fr ? "HH:mm" : "h:mm tt", culture) : "");
+            lignes.Add((m["id"]?.ToString() ?? "",
+                new[] { (aHeure ? HeureLocale(quand, fuseau) : quand).ToString(fr ? "ddd d MMM" : "ddd MMM d", culture),
+                        (string?)m["home_team"]?["full_name"] ?? "", score, (string?)m["visitor_team"]?["full_name"] ?? "" },
+                new[] { "", "", "", "" }));
+        }
+        Console.WriteLine(">>>   " + lignes.Count + " lignes");
+        return Results.Text(ReponseTableau(ligue,
+            new[] { "Text3X", "TeamFullName", "Text2X", "TeamFullName" },
+            fr ? new[] { "Date", "Domicile", "", "Extérieur" } : new[] { "Date", "Home", "", "Away" },
+            lignes), "application/json");
+    }
     if (ligue == "formulaone")
     {
         // Date | Grand Prix | Lieu | Vainqueur (toute la saison)
