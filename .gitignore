@@ -427,3 +427,6 @@ FodyWeavers.xsd
 
 server/ReTiledServer/wuident.cab
 server/ReTiledServer/wuident.txt
+
+# API keys (football-data.org, BALLDONTLIE) - never commit
+server/ReTiledServer/api-keys.json

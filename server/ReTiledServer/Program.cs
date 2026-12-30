@@ -50,6 +50,8 @@ app.MapGet("/dataaccessor/ais", (HttpContext ctx) =>
     string nomApp = idApp switch
     {
         "88dc96fe-550d-4785-b684-0154523c9daa" => "Meteo",
+        "165c309b-0cab-464f-af12-8094cc54dfb3" => "Actualite",
+        "64b97121-ec16-4d3d-a584-ddd8fe8dd821" => "Sport",
         _ => "app inconnue"
     };
     Console.WriteLine(">>> Jeton AIS demande par " + nomApp + " (ApplicationId " + idApp + "), on lui en donne un");
@@ -1715,6 +1717,481 @@ app.MapGet("/retiled/news/sources/{fichier}", (string fichier) =>
 });
 
 // ===================== FIN ACTUALITE =====================
+
+// ===================== SPORT (app Bing Sports) =====================
+// 1er essai : la configuration de l'app (AllSportsInfo) avec un seul groupe, le grand article du jour (TodayHero),
+// lu dans les flux RSS de la rubrique "sport" de news-sources.json. Ligues, scores et classements : plus tard.
+List<string> FluxSport(string marche) => RubriquesDuMarche(marche)
+    .Where(r => ((string)r!["id"]!).StartsWith("sport")).SelectMany(r => r!["feeds"]!.AsArray().Select(f => (string)f!)).ToList();
+
+// Les ligues que l'app affiche dans son menu. Les noms viennent de l'enumeration League ; les grandes ligues
+// ont un nom court (fran = Ligue 1, seri = Serie A...) comme dans LeagueCmsIDs de configuration.sqlite
+// de l'app (Microsoft.AppEx.Sports.BaseEnums.winmd) : il faut ces noms exacts. Le sport (SportsType) aussi.
+// (nom, nom affiche FR, nom affiche EN, sport)
+(string Nom, string Fr, string En, string Sport)[] liguesSport =
+{
+    ("fran", "Ligue 1", "Ligue 1", "soccer"),
+    ("soccer_chlg", "Ligue des champions", "Champions League", "soccer"),
+    ("epl", "Premier League", "Premier League", "soccer"),
+    ("liga", "Liga", "La Liga", "soccer"),
+    ("seri", "Serie A", "Serie A", "soccer"),
+    ("bund", "Bundesliga", "Bundesliga", "soccer"),
+    ("formulaone", "Formule 1", "Formula 1", "racing"),
+    ("nba", "NBA", "NBA", "basketball"),
+    ("nfl", "NFL", "NFL", "football"),
+    ("rugby_top_fourteen", "Top 14", "Top 14", "rugby"),
+    ("tennis_intl", "Tennis", "Tennis", "tennis"),
+    ("cycling_tdf", "Tour de France", "Tour de France", "cycling"),
+};
+(string Sport, string Fr, string En)[] sportsNoms =
+{
+    ("soccer", "Football", "Soccer"), ("racing", "Sport automobile", "Motorsport"), ("basketball", "Basket", "Basketball"),
+    ("football", "Football américain", "Football"), ("rugby", "Rugby", "Rugby"), ("tennis", "Tennis", "Tennis"), ("cycling", "Cyclisme", "Cycling"),
+};
+
+// Un bloc (cluster) pour le C# de l'app (ClusterConfigSchema) : TOUS les champs texte doivent etre remplis,
+// meme vides, sinon le JS plante en copiant le bloc ("Value cannot be null" sur maxcolumns...).
+JsonObject BlocSport(string type, string id, string titre, string maxColonnes = "") => new JsonObject
+{
+    ["Title"] = new JsonObject { ["Uri"] = "", ["InstId"] = "", ["Text"] = titre },
+    ["Type"] = type, ["Id"] = id, ["Name"] = id, ["RequestParams"] = "", ["RequestEndpoint"] = "",
+    ["ConfigOptions"] = new JsonArray(), ["RefreshFrequency"] = "", ["MoreText"] = "", ["Maxcolumns"] = maxColonnes
+};
+
+app.MapGet("/AppConfigV1.svc/AllSportsInfo/", (HttpRequest req) =>
+{
+    string marche = req.Query["mkt"].ToString();
+    bool fr = marche.ToLower().StartsWith("fr");
+    Console.WriteLine(">>> Sport : configuration de l'app (" + marche + ")");
+    // forme "SDI" lue par le C# de l'app (SdiResponse / SdiScenarioResponse dans Microsoft.AppEx.Sports.Schemas.winmd) :
+    // ServiceName + ScenarioName disent comment lire "Response"
+    string maintenant = DateTime.UtcNow.ToString("o");
+    var reponse = new JsonObject
+    {
+        ["TimeStamp"] = maintenant,
+        ["Results"] = new JsonArray
+        {
+            new JsonObject
+            {
+                // Results est une liste d'"object" cote C# : chaque element doit dire son type, en 1er
+                ["__type"] = "SdiScenarioResponse:#Microsoft.AppEx.Sports.Schemas.Sdi",
+                ["ServiceName"] = "AppConfigV1", ["ScenarioName"] = "AllSportsInfo",
+                ["HashCode"] = "1", ["TimeStamp"] = maintenant, ["League"] = "",
+                ["Response"] = new JsonObject
+                {
+                    // "Response" est une interface (IBaseSchema) cote C# : le lecteur JSON WCF veut le vrai type en 1er
+                    ["__type"] = "AppAllSportsInfoSchema:#Microsoft.AppEx.Sports.Schemas.App",
+                    ["DefaultLeagues"] = new JsonArray(liguesSport.Take(2).Select(l => (JsonNode)l.Nom).ToArray()),
+                    ["LeaguesInfo"] = new JsonArray(liguesSport.Select(l => (JsonNode)new JsonObject
+                    {
+                        ["LeagueName"] = l.Nom, ["LeagueDisplayName"] = fr ? l.Fr : l.En,
+                        ["LeagueGroupName"] = sportsNoms.First(x => x.Sport == l.Sport) is var g ? (fr ? g.Fr : g.En) : "",
+                        ["SportsType"] = l.Sport, ["PotentialPrimary"] = true
+                    }).ToArray()),
+                    // les groupes du menu "Autres sports" : un par sport, meme nom que LeagueGroupName des ligues
+                    ["GroupsOfLeagues"] = new JsonArray(sportsNoms.Select(x => (JsonNode)new JsonObject
+                    { ["GroupName"] = fr ? x.Fr : x.En, ["GroupDisplayName"] = fr ? x.Fr : x.En }).ToArray()),
+                    ["SportsInfo"] = new JsonArray(sportsNoms.Select(x => (JsonNode)new JsonObject { ["SportName"] = x.Sport, ["SportDisplayName"] = fr ? x.Fr : x.En }).ToArray()),
+                    ["CustomKeyValueConfig"] = new JsonArray(), // une liste de {Key, Value} (voir SportsServices.js), pas un objet
+                    ["Clusters"] = new JsonArray
+                    {
+                        BlocSport("TodayHero", "hero", fr ? "À la une" : "Top stories"),
+                        BlocSport("TodayNews", "news", fr ? "Actualités" : "News")
+                    }
+                }
+            }
+        }
+    };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+
+// La une du sport (format CMS, comme Actualite) : grand article + liste
+app.MapGet("/cg/v7/{marche}/sports/{page}", async (string marche, string page) =>
+{
+    Console.WriteLine(">>> Sport : page CMS " + page + " (" + marche + ")");
+    var listes = await Task.WhenAll(FluxSport(marche).Select(LireFlux));
+    var articles = listes.SelectMany(l => l).GroupBy(a => (string)a["id"]!).Select(g => g.First())
+                         .OrderByDescending(a => (string)a["date"]!).Take(13).ToList();
+    var clusters = new JsonArray();
+    if (articles.Count > 0)
+    {
+        var grand = articles.FirstOrDefault(a => a["image"] != null) ?? articles[0];
+        articles.Remove(grand);
+        clusters.Add(new JsonObject
+        {
+            ["type"] = "EntityList", ["lastModified"] = DateBdi(DateTime.UtcNow),
+            ["entityList"] = new JsonObject { ["type"] = "EntityList", ["collectionId"] = "hero", ["entities"] = new JsonArray { EntiteActu(grand, marche, true) } }
+        });
+        var entites = new JsonArray();
+        foreach (var a in articles) entites.Add(EntiteActu(a, marche, false));
+        clusters.Add(new JsonObject
+        {
+            ["type"] = "EntityList", ["lastModified"] = DateBdi(DateTime.UtcNow),
+            ["entityList"] = new JsonObject { ["type"] = "EntityList", ["collectionId"] = "topStories", ["categoryName"] = "Sport", ["entities"] = entites }
+        });
+    }
+    return Results.Text(new JsonObject { ["clusters"] = clusters }.ToJsonString(), "application/json");
+});
+
+// Actus sportives pour les groupes "TodayNews" / "CategoryNews" : format lu par le JavaScript de l'app
+// (EditorialCollectionCluster.js, _parseResponse) : NewsItems[{ItemSource:"rss", Title, Snippet, PublishTime, Source, ArticleUrl, Thumbnail}]
+async Task<IResult> ActusSport(HttpRequest req, string? recherche, int nombre)
+{
+    string marche = req.Query["mkt"].ToString();
+    if (marche == "") marche = "FR-FR";
+    var listes = await Task.WhenAll(FluxSport(marche).Select(LireFlux));
+    var articles = listes.SelectMany(l => l).GroupBy(a => (string)a["id"]!).Select(g => g.First());
+    if (!string.IsNullOrWhiteSpace(recherche))
+    {
+        string r = recherche.ToLowerInvariant();
+        articles = articles.Where(a => ((string)a["titre"]! + " " + (string)a["resume"]!).ToLowerInvariant().Contains(r));
+    }
+    var items = new JsonArray();
+    foreach (var a in articles.OrderByDescending(a => (string)a["date"]!).Take(nombre > 0 ? nombre : 30))
+    {
+        DateTime date = DateTime.Parse((string)a["date"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+        var item = new JsonObject
+        {
+            ["ItemSource"] = "rss", ["Title"] = (string)a["titre"]!, ["Snippet"] = (string)a["resume"]!,
+            ["PublishTime"] = date.ToString("r", CultureInfo.InvariantCulture), ["Source"] = (string)a["source"]!,
+            ["ArticleUrl"] = (string)a["lien"]!, ["SourceImageUrl"] = (string)a["favicon"]!
+        };
+        if (a["image"] != null) item["Thumbnail"] = new JsonObject { ["Url"] = (string)a["image"]!, ["Width"] = 400, ["Height"] = 225, ["Attribution"] = (string)a["source"]! };
+        items.Add(item);
+    }
+    Console.WriteLine(">>> Sport : " + items.Count + " actus envoyees" + (recherche != null ? " (recherche \"" + recherche + "\")" : ""));
+    // Les deux formes a la fois : version 2.0 (Results > Response) et l'ancienne (NewsItems directement)
+    var reponse = new JsonObject
+    {
+        ["NewsItems"] = items.DeepClone(),
+        ["Results"] = new JsonArray { new JsonObject { ["Response"] = new JsonObject { ["NewsItems"] = items } } }
+    };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+}
+app.MapGet("/{service}.svc/RSSNews/{marche}/{nombre:int}", (HttpRequest req, int nombre) => ActusSport(req, null, nombre));
+app.MapGet("/{service}.svc/NewsByCategory/{nombre:int}", (HttpRequest req, int nombre) => ActusSport(req, null, nombre));
+app.MapGet("/{service}.svc/GroupedNewsByCategory/{nombre:int}/", (HttpRequest req, int nombre) => ActusSport(req, null, nombre));
+app.MapGet("/{service}.svc/NewsByQuery/{recherche}/{nombre:int}", (HttpRequest req, string recherche, int nombre) => ActusSport(req, recherche, nombre));
+
+// Largeur et hauteur d'une image JPEG ou PNG, lues dans son en-tete (sans la decoder)
+(int, int) TailleImage(byte[] o)
+{
+    try
+    {
+        if (o.Length > 24 && o[0] == 0x89 && o[1] == 0x50) // PNG : bloc IHDR
+            return ((o[16] << 24) | (o[17] << 16) | (o[18] << 8) | o[19], (o[20] << 24) | (o[21] << 16) | (o[22] << 8) | o[23]);
+        if (o.Length > 4 && o[0] == 0xFF && o[1] == 0xD8) // JPEG : on cherche le bloc SOF (C0 a CF, sauf C4, C8, CC)
+        {
+            int i = 2;
+            while (i + 9 < o.Length)
+            {
+                if (o[i] != 0xFF) { i++; continue; }
+                byte m = o[i + 1];
+                int longueur = (o[i + 2] << 8) | o[i + 3];
+                if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)
+                    return ((o[i + 7] << 8) | o[i + 8], (o[i + 5] << 8) | o[i + 6]);
+                i += 2 + longueur;
+            }
+        }
+    }
+    catch { }
+    return (0, 0);
+}
+
+// Windows 8.1 refuse TOUTE la vignette si sa photo pese plus de 200 Ko (ou depasse 1024 x 1024 pixels).
+// On verifie donc le poids de la photo avant de la mettre sur une vignette (resultat garde en memoire).
+var poidsImages = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
+async Task<bool> ImageOkPourVignette(string url)
+{
+    if (!poidsImages.TryGetValue(url, out long poids))
+    {
+        poids = -1;
+        try
+        {
+            // On telecharge la photo (les vignettes n'acceptent que du JPEG ou du PNG, pas le WebP des sites modernes)
+            var rep = await clientFlux.GetAsync(url);
+            string type = rep.Content.Headers.ContentType?.MediaType ?? "?";
+            byte[] octets = await rep.Content.ReadAsByteArrayAsync();
+            bool jpegOuPng = (octets.Length > 3 && octets[0] == 0xFF && octets[1] == 0xD8) || (octets.Length > 3 && octets[0] == 0x89 && octets[1] == 0x50);
+            var (largeur, hauteur) = TailleImage(octets);
+            bool tailleOk = largeur > 0 && largeur <= 1024 && hauteur <= 1024;
+            poids = rep.IsSuccessStatusCode && jpegOuPng && tailleOk ? octets.Length : -1;
+            Console.WriteLine(">>>   photo de vignette " + (octets.Length / 1024) + " Ko, " + largeur + " x " + hauteur + " (" + type + ")"
+                + (poids > 0 ? " : ok" : " : REFUSEE") + " : " + url);
+        }
+        catch { }
+        poidsImages[url] = poids;
+    }
+    return poids > 0 && poids <= 200 * 1024;
+}
+
+// Vignette dynamique de Sport : un article sportif (meme modele XML que la vignette Actualite)
+app.MapGet("/cgtile/v1/{marche}/Sports/{page}", async (string marche, string page) =>
+{
+    var listes = await Task.WhenAll(FluxSport(marche).Select(LireFlux));
+    var articles = listes.SelectMany(l => l).GroupBy(a => (string)a["id"]!).Select(g => g.First())
+                         .Where(a => a["image"] != null).OrderByDescending(a => (string)a["date"]!).Take(20).ToList();
+    var bonnes = new List<JsonObject>();
+    foreach (var x in articles) { if (bonnes.Count >= 4) break; if (await ImageOkPourVignette((string)x["image"]!)) bonnes.Add(x); }
+    articles = bonnes;
+    if (articles.Count == 0) return Results.Text("<tile><visual version=\"2\"></visual></tile>", "application/xml");
+    // Today.xml = 1er article, today/2.xml = 2e, etc.
+    int numero = 1;
+    var m = System.Text.RegularExpressions.Regex.Match(page, @"(\d+)\.xml$");
+    if (m.Success) numero = int.Parse(m.Groups[1].Value);
+    var a = articles[Math.Min(numero - 1, articles.Count - 1)];
+    string titre = System.Security.SecurityElement.Escape((string)a["titre"]!)!, img = System.Security.SecurityElement.Escape((string)a["image"]!)!;
+    Console.WriteLine(">>> Vignette Sport " + numero + " : " + (string)a["titre"]!);
+    string xml = "<tile><visual version=\"2\" branding=\"name\">"
+        + "<binding template=\"TileSquare150x150PeekImageAndText04\" fallback=\"TileSquarePeekImageAndText04\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+        + "<binding template=\"TileWide310x150ImageAndText01\" fallback=\"TileWideImageAndText01\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+        + "<binding template=\"TileSquare310x310ImageAndText01\"><image id=\"1\" src=\"" + img + "\"/><text id=\"1\">" + titre + "</text></binding>"
+        + "</visual></tile>";
+    return Results.Text(xml, "application/xml");
+});
+app.MapGet("/cgtile/v1/{marche}/Sports/today/{page}", async (string marche, string page, HttpContext ctx) =>
+    Results.Redirect("/cgtile/v1/" + marche + "/Sports/" + page));
+
+// Partenaires de Sport : aucun (meme reponse vide qu'Actualite)
+app.MapGet("/pd/v4/{marche}/sports/partner.js", () => Results.Text(partenairesVides, "application/json"));
+// Page d'une ligue (ex. Ligue 1 = "fran") : le "plan" de la page, lu par le C# de l'app (PageSchema).
+// Chaque bloc (cluster) demande ensuite ses propres donnees. 1er essai : actus, calendrier, classement.
+app.MapGet("/LeagueV1.svc/PageData/{ligue}/", (string ligue, HttpRequest req) =>
+{
+    string marche = req.Query["mkt"].ToString();
+    bool fr = marche.ToLower().StartsWith("fr");
+    var info = liguesSport.FirstOrDefault(l => l.Nom == ligue);
+    string nom = info.Nom == null ? ligue : (fr ? info.Fr : info.En);
+    Console.WriteLine(">>> Sport : page de la ligue " + ligue + " (" + marche + ")");
+    JsonObject Bloc(string type, string id, string titre) => BlocSport(type, id, titre);
+    string maintenant = DateTime.UtcNow.ToString("o");
+    var reponse = new JsonObject
+    {
+        ["TimeStamp"] = maintenant,
+        ["Results"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["__type"] = "SdiScenarioResponse:#Microsoft.AppEx.Sports.Schemas.Sdi",
+                // la requete demande "PageData" mais le C# attend "GetLeaguePageData" dans la reponse (responseScenarioName)
+                ["ServiceName"] = "LeagueV1", ["ScenarioName"] = "GetLeaguePageData",
+                ["HashCode"] = "1", ["TimeStamp"] = maintenant, ["League"] = ligue,
+                ["Response"] = new JsonObject
+                {
+                    ["__type"] = "PageSchema:#Microsoft.AppEx.Sports.Schemas.Common",
+                    ["Title"] = nom, ["Status"] = "success", ["SportsType"] = info.Sport ?? "", ["InstId"] = "",
+                    ["EntityData"] = new JsonObject { ["EntityType"] = "League", ["EntityId"] = ligue, ["EntityDisplayName"] = nom },
+                    ["Clusters"] = new JsonArray
+                    {
+                        Bloc("LeagueNews", "news", fr ? "Actualités" : "News"),
+                        Bloc("LeagueScheduleTable", "schedule", fr ? "Calendrier" : "Schedule"),
+                        Bloc("TeamStandingsTable", "standings", fr ? "Classement" : "Standings")
+                    }
+                }
+            }
+        }
+    };
+    return Results.Text(reponse.ToJsonString(), "application/json");
+});
+// ---------- Scores et classements (football-data.org) ----------
+// La cle est dans api-keys.json (jamais sur GitHub, voir .gitignore). On n'affiche jamais la cle dans la console.
+// Offre gratuite : 10 demandes par minute -> cache de 10 minutes + une demande a la fois, espacees de 7 secondes.
+string? cleFootballData = null;
+try
+{
+    var cles = JsonNode.Parse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "api-keys.json")));
+    cleFootballData = (string?)cles?["footballData"];
+}
+catch { }
+Console.WriteLine(">>> Sport : cle football-data.org " + (string.IsNullOrWhiteSpace(cleFootballData) ? "ABSENTE" : "presente"));
+
+// nom de ligue de l'app -> code de competition football-data.org
+var codesFootballData = new Dictionary<string, string>
+{
+    ["fran"] = "FL1", ["epl"] = "PL", ["liga"] = "PD", ["seri"] = "SA", ["soccer_chlg"] = "CL"
+};
+var cacheFootballData = new System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Quand, JsonNode? Donnees)>();
+var verrouFootballData = new SemaphoreSlim(1, 1);
+DateTime derniereDemandeFootballData = DateTime.MinValue;
+
+async Task<JsonNode?> DemanderFootballData(string chemin)
+{
+    if (string.IsNullOrWhiteSpace(cleFootballData)) return null;
+    if (cacheFootballData.TryGetValue(chemin, out var deja) && DateTime.UtcNow - deja.Quand < TimeSpan.FromMinutes(10))
+        return deja.Donnees;
+    await verrouFootballData.WaitAsync();
+    try
+    {
+        if (cacheFootballData.TryGetValue(chemin, out deja) && DateTime.UtcNow - deja.Quand < TimeSpan.FromMinutes(10))
+            return deja.Donnees;
+        var attente = TimeSpan.FromSeconds(7) - (DateTime.UtcNow - derniereDemandeFootballData);
+        if (attente > TimeSpan.Zero) await Task.Delay(attente);
+        derniereDemandeFootballData = DateTime.UtcNow;
+        using var demande = new HttpRequestMessage(HttpMethod.Get, "https://api.football-data.org/v4/" + chemin);
+        demande.Headers.Add("X-Auth-Token", cleFootballData);
+        using var rep = await clientFlux.SendAsync(demande);
+        Console.WriteLine(">>>   football-data.org " + chemin + " : " + (int)rep.StatusCode);
+        if (!rep.IsSuccessStatusCode) return deja.Donnees; // on garde l'ancien cache s'il y en a un
+        var donnees = JsonNode.Parse(await rep.Content.ReadAsStringAsync());
+        cacheFootballData[chemin] = (DateTime.UtcNow, donnees);
+        return donnees;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine(">>>   football-data.org " + chemin + " : erreur " + ex.Message);
+        return deja.Donnees;
+    }
+    finally { verrouFootballData.Release(); }
+}
+
+// Reponse SDI commune pour les pages de ligue (le C# de l'app veut les __type en premier)
+string ReponseLigue(string scenario, string ligue, JsonObject contenu)
+{
+    string maintenant = DateTime.UtcNow.ToString("o");
+    return new JsonObject
+    {
+        ["TimeStamp"] = maintenant,
+        ["Results"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["__type"] = "SdiScenarioResponse:#Microsoft.AppEx.Sports.Schemas.Sdi",
+                ["ServiceName"] = "LeagueV1", ["ScenarioName"] = scenario,
+                ["HashCode"] = "1", ["TimeStamp"] = maintenant, ["League"] = ligue,
+                ["Response"] = contenu
+            }
+        }
+    }.ToJsonString();
+}
+
+// Heure locale du client (ex. "Romance Standard Time" = heure de Paris), sinon UTC
+DateTime HeureLocale(DateTime utc, string fuseau)
+{
+    try { return TimeZoneInfo.ConvertTimeFromUtc(utc, TimeZoneInfo.FindSystemTimeZoneById(fuseau)); }
+    catch { return utc; }
+}
+
+// Calendrier : un tableau Date | Domicile | Score | Exterieur (LeagueScheduleTableDataSchema)
+app.MapGet("/LeagueV1.svc/LeagueScheduleTable/{ligue}/", async (string ligue, HttpRequest req) =>
+{
+    string marche = req.Query["mkt"].ToString();
+    bool fr = marche.ToLower().StartsWith("fr");
+    var culture = new CultureInfo(fr ? "fr-FR" : "en-US");
+    string fuseau = req.Query["timezone"].ToString();
+    Console.WriteLine(">>> Sport : calendrier de " + ligue);
+    var termines = new JsonArray(); var aVenir = new JsonArray(); var tous = new JsonArray();
+    if (codesFootballData.TryGetValue(ligue, out var code))
+    {
+        string du = DateTime.UtcNow.AddDays(-10).ToString("yyyy-MM-dd"), au = DateTime.UtcNow.AddDays(20).ToString("yyyy-MM-dd");
+        var donnees = await DemanderFootballData("competitions/" + code + "/matches?dateFrom=" + du + "&dateTo=" + au);
+        foreach (var m in donnees?["matches"]?.AsArray() ?? new JsonArray())
+        {
+            if (m == null) continue;
+            DateTime quand = DateTime.Parse((string)m["utcDate"]!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
+            string statut = (string?)m["status"] ?? "";
+            bool fini = statut == "FINISHED";
+            bool enCours = statut == "IN_PLAY" || statut == "PAUSED";
+            string score = (fini || enCours)
+                ? (m["score"]?["fullTime"]?["home"]?.ToString() ?? "-") + " - " + (m["score"]?["fullTime"]?["away"]?.ToString() ?? "-")
+                : (fr ? "à venir" : "vs");
+            JsonObject Case(string texte) => new JsonObject { ["Type"] = 1, ["Text"] = texte, ["ImgSrc"] = "" };
+            string Equipe(JsonNode? e) => (string?)e?["shortName"] ?? (string?)e?["name"] ?? "";
+            var ligne = new JsonObject
+            {
+                ["Id"] = m["id"]?.ToString() ?? "",
+                ["EntryList"] = new JsonArray
+                {
+                    Case(HeureLocale(quand, fuseau).ToString(fr ? "ddd d MMM HH:mm" : "ddd MMM d h:mm tt", culture)),
+                    Case(Equipe(m["homeTeam"])), Case(score), Case(Equipe(m["awayTeam"]))
+                }
+            };
+            (fini ? termines : aVenir).Add(ligne);
+            tous.Add(ligne.DeepClone());
+        }
+    }
+    JsonObject Colonne(string type) => new JsonObject { ["ItemClass"] = "", ["ItemWidth"] = "", ["ItemType"] = type };
+    JsonObject Entete(string titre, string type) => new JsonObject { ["IsValid"] = true, ["Title"] = titre, ["TitleClass"] = "", ["TitleWidth"] = "", ["TitleType"] = type };
+    var contenu = new JsonObject
+    {
+        ["__type"] = "LeagueScheduleTableDataSchema:#Microsoft.AppEx.Sports.Schemas.League",
+        ["CompletedGames"] = termines, ["UpcomingGames"] = aVenir, ["ResultList"] = tous,
+        ["ColumnDef"] = new JsonArray { Colonne("date"), Colonne("teamname"), Colonne("number"), Colonne("teamname") },
+        ["HeaderInfo"] = new JsonArray
+        {
+            Entete(fr ? "Date" : "Date", "date"), Entete(fr ? "Domicile" : "Home", "teamname"),
+            Entete("Score", "number"), Entete(fr ? "Extérieur" : "Away", "teamname")
+        },
+        ["NextRefreshInterval"] = -1, ["NumColumns"] = 4
+    };
+    Console.WriteLine(">>>   " + tous.Count + " matchs envoyes");
+    return Results.Text(ReponseLigue("LeagueScheduleTable", ligue, contenu), "application/json");
+});
+
+// Classement (LeagueStandingsSchema) : tous les champs texte remplis, meme vides (sinon le JS plante)
+// meme reponse pour "LeagueStandings" (bloc NBA) et "TeamStandings" (tableau foot, bloc TeamStandingsTable) :
+// le nom du scenario renvoye est celui de l'adresse demandee
+async Task<IResult> ClassementLigue(string ligue, HttpRequest req)
+{
+    string scenario = req.Path.Value!.Split('/', StringSplitOptions.RemoveEmptyEntries)[1];
+    Console.WriteLine(">>> Sport : classement de " + ligue + " (" + scenario + ")");
+    bool frL = req.Query["mkt"].ToString().ToLower().StartsWith("fr");
+    var infoL = liguesSport.FirstOrDefault(l => l.Nom == ligue);
+    string nomLigue = infoL.Nom == null ? ligue : (frL ? infoL.Fr : infoL.En);
+    var equipes = new JsonArray();
+    if (codesFootballData.TryGetValue(ligue, out var code))
+    {
+        var donnees = await DemanderFootballData("competitions/" + code + "/standings");
+        // on prend le classement general (TOTAL) ; en Ligue des champions il y a une seule phase de ligue
+        var classement = donnees?["standings"]?.AsArray().FirstOrDefault(c => (string?)c?["type"] == "TOTAL");
+        foreach (var l in classement?["table"]?.AsArray() ?? new JsonArray())
+        {
+            if (l == null) continue;
+            var e = l["team"];
+            JsonObject Bilan() => new JsonObject { ["Wins"] = "", ["Losses"] = "", ["Ties"] = "", ["OvertimeLosses"] = "" };
+            JsonObject Paire() => new JsonObject { ["Name"] = "", ["Value"] = "" };
+            var info = new JsonObject();
+            foreach (var champ in new[] { "GameType", "PreviousOverallRank", "MovementWithImage", "Winningpercentage", "GamesBack",
+                "Divisionname", "TeamCity", "ClinchedInfo", "OverTimeLosses", "TeamRecord", "DivisionRanking", "DivisionWins",
+                "DivisionLosses", "ConferenceRanking", "ConferenceName", "HomeWinLossOvertimeloss", "HomeWinLoss", "AwayWinLoss",
+                "AwayWinLossOvertimeloss", "LastTenwinOvertimeloss", "LastTenGamesWinLoss", "Streakwinningkind", "ConferenceGamesBack",
+                "WcGamesBack", "ConfDivision", "DivisionTitle" })
+                info[champ] = "";
+            info["Localid"] = e?["id"]?.ToString() ?? "";
+            info["Globalid"] = e?["id"]?.ToString() ?? "";
+            info["Fullteamname"] = (string?)e?["name"] ?? "";
+            info["Teamname"] = (string?)e?["shortName"] ?? (string?)e?["name"] ?? "";
+            info["TeamAlias"] = (string?)e?["tla"] ?? "";
+            info["TeamImg"] = new JsonObject { ["SrcUrl"] = (string?)e?["crest"] ?? "", ["FallBackUrl"] = "", ["Alt"] = (string?)e?["shortName"] ?? "", ["Title"] = "", ["Height"] = "", ["Width"] = "" };
+            info["Index"] = (int?)l["position"] ?? 0;
+            info["OverallRank"] = l["position"]?.ToString() ?? "";
+            info["GamesPlayed"] = l["playedGames"]?.ToString() ?? "";
+            info["Wins"] = l["won"]?.ToString() ?? "";
+            info["Ties"] = l["draw"]?.ToString() ?? "";
+            info["Losses"] = l["lost"]?.ToString() ?? "";
+            info["GoalsFor"] = l["goalsFor"]?.ToString() ?? "";
+            info["GoalsAgainst"] = l["goalsAgainst"]?.ToString() ?? "";
+            info["GoalsDifference"] = l["goalDifference"]?.ToString() ?? "";
+            info["TotalPoints"] = l["points"]?.ToString() ?? "";
+            info["LastFive"] = ((string?)l["form"] ?? "").Replace(",", "");
+            info["LeagueName"] = ligue;
+            // le bloc Classement range les equipes par division : en foot, une seule division = la ligue
+            info["Divisionname"] = nomLigue; info["DivisionTitle"] = nomLigue; info["ConfDivision"] = "conference1";
+            info["Home"] = Bilan(); info["Away"] = Bilan(); info["Division"] = Bilan(); info["Last10"] = Bilan();
+            info["RecordStats"] = new JsonArray(); info["Streak"] = Paire(); info["Last5"] = Paire();
+            equipes.Add(info);
+        }
+    }
+    var contenu = new JsonObject
+    {
+        ["__type"] = "LeagueStandingsSchema:#Microsoft.AppEx.Sports.Schemas.League",
+        ["StandingsInfo"] = equipes, ["StandingsLegendInfo"] = new JsonArray()
+    };
+    Console.WriteLine(">>>   " + equipes.Count + " equipes envoyees");
+    return Results.Text(ReponseLigue(scenario, ligue, contenu), "application/json");
+}
+app.MapGet("/LeagueV1.svc/LeagueStandings/{ligue}/", (string ligue, HttpRequest req) => ClassementLigue(ligue, req));
+app.MapGet("/LeagueV1.svc/TeamStandings/{ligue}/", (string ligue, HttpRequest req) => ClassementLigue(ligue, req));
+// ===================== FIN SPORT =====================
 
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
 byte[] tuileVide = Png(256, 256, new byte[256 * 256 * 4]);
