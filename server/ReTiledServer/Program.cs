@@ -2697,6 +2697,232 @@ app.MapGet("/retiled/sports/calendrier/{ligue}/{equipe?}", async (string ligue, 
 });
 // ===================== FIN SPORT =====================
 
+// ===================== VOYAGE (app Bing Travel) =====================
+// La une de l'accueil (js/DataProvider/CMSHomeDataProvider.js) : home2.js au format CMS (comme Actualite / Sport).
+// L'app y cherche les listes "travelNewsArticles" (actus) et "TripIdeas" (idees de voyage, plus tard) et en fait
+// son grand bandeau (PlatformHeroControl). Actus = rubrique "voyage" de news-sources.json.
+List<string> FluxVoyage(string marche) => RubriquesDuMarche(marche)
+    .Where(r => (string)r!["id"]! == "voyage").SelectMany(r => r!["feeds"]!.AsArray().Select(f => (string)f!)).ToList();
+app.MapGet("/cg/v7/{marche}/Travel/home2.js", async (string marche) =>
+{
+    var listes = await Task.WhenAll(FluxVoyage(marche).Select(LireFlux));
+    var articles = listes.SelectMany(l => l).GroupBy(a => (string)a["id"]!).Select(g => g.First())
+                         .OrderByDescending(a => (string)a["date"]!).Take(15).ToList();
+    var entites = new JsonArray();
+    // Les 3 premiers (entityType "Hero") vont dans le grand bandeau ; l'app les RETIRE du bloc « Actualité »
+    // (CmsClusterBase._checkAndExtractHeroEntity), donc les suivants sont envoyes en articles normaux.
+    // Seulement les articles avec photo (le bloc les refuse sans image).
+    int rang = 0;
+    foreach (var a in articles.Where(a => a["image"] != null)) entites.Add(EntiteActu(a, marche, rang++ < 3));
+    Console.WriteLine(">>> Voyage : accueil, " + entites.Count + " actus envoyees (" + marche + ")");
+    var clusters = new JsonArray
+    {
+        new JsonObject
+        {
+            ["type"] = "EntityList", ["lastModified"] = DateBdi(DateTime.UtcNow),
+            ["entityList"] = new JsonObject { ["type"] = "EntityList", ["collectionId"] = "travelNewsArticles", ["entities"] = entites }
+        }
+    };
+    return Results.Text(new JsonObject { ["clusters"] = clusters }.ToJsonString(), "application/json");
+});
+// Page d'un article de Voyage : meme page que dans Actualite (resume + lien vers le journal)
+app.MapGet("/article/v4/{marche}/travel/{id}", (string marche, string id) => PageArticle(marche, id));
+app.MapGet("/article/v4/v2/{marche}/travel/{id}", (string marche, string id) => PageArticle(marche, id));
+// Recherche de destinations (travel.services.appex.bing.com/api/autosuggest/lookup?entityType=DE&request=Paris&market=fr-fr)
+// Format lu dans AppEx.Travel.Services.winmd (AzureAutoSuggestResponse) :
+// {autoSuggestResults:[{display, code, entityType, rank}]}. entityType : "DE" destination, "AP" aeroport, "HC" ville hotel, "AL" compagnie.
+// Destinations = pages de Wikivoyage (recherche par debut de titre) ; code = numero Wikidata (ex. Q90 = Paris).
+// Aeroports / compagnies / hotels : pas encore (liste vide).
+app.MapGet("/api/autosuggest/lookup", async (HttpRequest req) =>
+{
+    string type = req.Query["entityType"].ToString().ToUpperInvariant();
+    string texte = req.Query["request"].ToString().Trim();
+    string langue = req.Query["market"].ToString().Split('-')[0].ToLowerInvariant();
+    if (langue != "fr" && langue != "de" && langue != "es" && langue != "it") langue = "en";
+    var resultats = new JsonArray();
+    if (type == "DE" && texte.Length > 0)
+    {
+        try
+        {
+            string adresse = "https://" + langue + ".wikivoyage.org/w/api.php?action=query&format=json&generator=prefixsearch&gpslimit=10&prop=pageprops&ppprop=wikibase_item&gpssearch=" + Uri.EscapeDataString(texte);
+            var donnees = JsonNode.Parse(await clientFlux.GetStringAsync(adresse));
+            var pages = donnees?["query"]?["pages"]?.AsObject().Select(x => x.Value).Where(x => x != null)
+                .OrderBy(x => (int?)x!["index"] ?? 99).ToList() ?? new List<JsonNode?>();
+            int rang = 1;
+            foreach (var page in pages)
+            {
+                string? qid = (string?)page?["pageprops"]?["wikibase_item"];
+                if (qid == null) continue;
+                resultats.Add(new JsonObject { ["display"] = (string?)page!["title"] ?? "", ["code"] = qid, ["entityType"] = "DE", ["rank"] = rang++ });
+            }
+        }
+        catch (Exception e) { Console.WriteLine(">>> Voyage : recherche Wikivoyage en erreur (" + e.Message + ")"); }
+    }
+    Console.WriteLine(">>> Voyage : recherche \"" + texte + "\" (" + type + ") : " + resultats.Count + " resultats");
+    return Results.Text(new JsonObject { ["autoSuggestResults"] = resultats }.ToJsonString(), "application/json");
+});
+// Articles avec page + contenu (articleId = "pageId/contentId", CmsUtilities.generateArticleInfo)
+app.MapGet("/article/v4/{marche}/travel/{page}/{id}", (string marche, string page, string id) => PageArticle(marche, id));
+app.MapGet("/article/v4/v2/{marche}/travel/{page}/{id}", (string marche, string page, string id) => PageArticle(marche, id));
+
+// Fiche d'une destination (travel.services.appex.bing.com/api/entity/lookup?keys=Destination.Q90,...&language=fr-fr&r0=300x300)
+// Format lu dans AppEx.Travel.Services.winmd (EntityLookupResponse / EntityLookupResult) :
+// {entities:[{type, code, language, name, displayName, city, state, stateCode, countryRegionCode, countryRegion,
+//   latitude, longitude, imageUrl, entityPath, parentEntityPath, globalRegion, globalRegionName, notFound, ...}], count, error}
+// type = enumeration EntityType (Destination = 1). Donnees : Wikidata (CC0) ; photo : Wikimedia Commons (P18).
+var cacheWikidata = new System.Collections.Concurrent.ConcurrentDictionary<string, JsonNode?>();
+async Task<Dictionary<string, JsonNode?>> EntitesWikidata(IEnumerable<string> ids, string langue)
+{
+    var resultat = new Dictionary<string, JsonNode?>();
+    var manquants = new List<string>();
+    foreach (var id in ids.Distinct())
+        if (cacheWikidata.TryGetValue(langue + ":" + id, out var e)) resultat[id] = e; else manquants.Add(id);
+    foreach (var paquet in manquants.Chunk(40))
+    {
+        string adresse = "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels|claims|sitelinks&languages=" + langue + "|en&ids=" + string.Join("|", paquet);
+        var donnees = JsonNode.Parse(await clientFlux.GetStringAsync(adresse));
+        foreach (var id in paquet)
+        {
+            var e = donnees?["entities"]?[id];
+            cacheWikidata[langue + ":" + id] = e?.DeepClone();
+            resultat[id] = e;
+        }
+    }
+    return resultat;
+}
+string NomWikidata(JsonNode? e, string langue) => (string?)e?["labels"]?[langue]?["value"] ?? (string?)e?["labels"]?["en"]?["value"] ?? "";
+JsonNode? Valeur(JsonNode? e, string propriete) => e?["claims"]?[propriete]?.AsArray().FirstOrDefault()?["mainsnak"]?["datavalue"]?["value"];
+// Miniature Wikimedia Commons : /thumb/{h0}/{h0h1}/{Fichier}/{largeur}px-{Fichier} (h = md5 du nom avec des _)
+string MiniatureCommons(string fichier, int largeur)
+{
+    string nom = fichier.Replace(' ', '_');
+    string h = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(nom))).ToLowerInvariant();
+    string chemin = h[0] + "/" + h.Substring(0, 2) + "/" + Uri.EscapeDataString(nom);
+    string vignette = largeur + "px-" + Uri.EscapeDataString(nom) + (nom.EndsWith(".svg", StringComparison.OrdinalIgnoreCase) ? ".png" : "");
+    return "https://upload.wikimedia.org/wikipedia/commons/thumb/" + chemin + "/" + vignette;
+}
+app.MapGet("/api/entity/lookup", async (HttpRequest req) =>
+{
+    string langue = req.Query["language"].ToString().Split('-')[0].ToLowerInvariant();
+    if (langue == "") langue = "fr";
+    var cles = req.Query["keys"].ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    var entites = new JsonArray();
+    var qids = cles.Select(c => c.Split('.').Last()).Where(c => System.Text.RegularExpressions.Regex.IsMatch(c, "^Q[0-9]+$")).ToList();
+    Dictionary<string, JsonNode?> fiches = new(), pays = new();
+    try
+    {
+        fiches = await EntitesWikidata(qids, langue);
+        var idsPays = fiches.Values.Select(f => (string?)Valeur(f, "P17")?["id"]).Where(x => x != null).Select(x => x!).ToList();
+        pays = await EntitesWikidata(idsPays, langue);
+    }
+    catch (Exception e) { Console.WriteLine(">>> Voyage : Wikidata en erreur (" + e.Message + ")"); }
+    foreach (var cle in cles)
+    {
+        string code = cle.Split('.').Last();
+        fiches.TryGetValue(code, out var f);
+        string nom = NomWikidata(f, langue);
+        var coord = Valeur(f, "P625");
+        string? idPays = (string?)Valeur(f, "P17")?["id"];
+        JsonNode? p = idPays != null && pays.TryGetValue(idPays, out var pp) ? pp : null;
+        string? photo = (string?)Valeur(f, "P18");
+        // type = enumeration EntityType : Destination 1, City 2, Airport 3, Airline 4 (d'apres le debut de la cle)
+        string sorte = cle.Split('.')[0];
+        int numeroType = sorte == "City" ? 2 : sorte == "Airport" ? 3 : sorte == "Airline" ? 4 : 1;
+        entites.Add(new JsonObject
+        {
+            ["type"] = numeroType, ["code"] = code, ["language"] = req.Query["language"].ToString(),
+            ["name"] = nom, ["displayName"] = nom, ["city"] = nom, ["state"] = "", ["stateCode"] = "",
+            ["countryRegionCode"] = (string?)Valeur(p, "P297") ?? "", ["countryRegion"] = NomWikidata(p, langue),
+            ["latitude"] = (double?)coord?["latitude"] ?? 0, ["longitude"] = (double?)coord?["longitude"] ?? 0,
+            ["isMajorAirport"] = false, ["isMetroAirportCode"] = false, ["locationId"] = "", ["kayakCityId"] = "",
+            ["imageUrl"] = photo != null ? MiniatureCommons(photo, 330) : "",
+            ["notFound"] = f == null || nom == "", ["entityPath"] = "", ["parentEntityPath"] = "", ["globalRegion"] = 0, ["globalRegionName"] = ""
+        });
+    }
+    Console.WriteLine(">>> Voyage : fiche " + string.Join(",", cles) + " : " + string.Join(", ", entites.Select(e => (string?)e?["name"])));
+    return Results.Text(new JsonObject { ["entities"] = entites, ["count"] = entites.Count, ["error"] = false }.ToJsonString(), "application/json");
+});
+// Photos d'une destination (travel.images.appex.bing.com/destinations/{code}/img/{hero|thumb}.jpg) :
+// la photo principale Wikidata (P18), envoyee vers la miniature Wikimedia Commons (960 px grand bandeau, 330 px vignette)
+app.MapGet("/destinations/{code}/img/{nom}.jpg", async (string code, string nom) =>
+{
+    if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^Q[0-9]+$")) return Results.NotFound();
+    try
+    {
+        var fiches = await EntitesWikidata(new[] { code }, "fr");
+        string? photo = fiches.TryGetValue(code, out var f) ? (string?)Valeur(f, "P18") : null;
+        if (photo == null) return Results.NotFound();
+        return Results.Redirect(MiniatureCommons(photo, nom == "thumb" ? 330 : 960));
+    }
+    catch { return Results.NotFound(); }
+});
+// Page d'une destination (appex.bing.com/travel?a=AppExDestinationsV2.1&q=Paris&id=Q90&language=fr-fr)
+// Lu dans js/DestinationDetailData.js : {BdiGeneric_BingResponse_1_0:{Responses:[{Response:"<JSON en TEXTE>"}]}}
+// et dans ce JSON : Name, Latitude, Longitude, BoundingBox (4 nombres), LayoutType (1 ENUS, 2 VeryDeep, 3 ROW),
+// Overview (texte d'intro), Images [{Attribution, Caption, Images:[{Url,Width,Height}]}], Attractions, Currencies...
+// Texte : introduction de la page Wikivoyage (CC BY-SA, citee) ; photo : Wikimedia Commons ; position : Wikidata.
+app.MapGet("/travel", async (HttpRequest req) =>
+{
+    if (req.Query["a"].ToString() != "AppExDestinationsV2.1") { Console.WriteLine(">>> Voyage : demande /travel inconnue (" + req.Query["a"] + ")"); return Results.Ok(); }
+    string code = req.Query["id"].ToString();
+    string langue = req.Query["language"].ToString().Split('-')[0].ToLowerInvariant();
+    if (langue == "") langue = "fr";
+    if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^Q[0-9]+$")) return Results.NotFound();
+    JsonNode? f = null;
+    try { f = (await EntitesWikidata(new[] { code }, langue)).GetValueOrDefault(code); } catch (Exception e) { Console.WriteLine(">>> Voyage : Wikidata en erreur (" + e.Message + ")"); }
+    string nom = NomWikidata(f, langue);
+    if (nom == "") nom = req.Query["q"].ToString();
+    var coord = Valeur(f, "P625");
+    double la = (double?)coord?["latitude"] ?? 0, lo = (double?)coord?["longitude"] ?? 0;
+    // introduction Wikivoyage (dans la langue de l'app, sinon en anglais)
+    string intro = "";
+    foreach (var l in new[] { langue, "en" }.Distinct())
+    {
+        string? titre = (string?)f?["sitelinks"]?[l + "wikivoyage"]?["title"];
+        if (titre == null) continue;
+        try
+        {
+            var page = JsonNode.Parse(await clientFlux.GetStringAsync("https://" + l + ".wikivoyage.org/w/api.php?action=query&format=json&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=" + Uri.EscapeDataString(titre)));
+            intro = page?["query"]?["pages"]?.AsObject().Select(x => (string?)x.Value?["extract"]).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim() ?? "";
+            if (intro != "") { intro += "\n\n" + (l == "fr" ? "Source : Wikivoyage (CC BY-SA)" : "Source: Wikivoyage (CC BY-SA)"); break; }
+        }
+        catch (Exception e) { Console.WriteLine(">>> Voyage : Wikivoyage en erreur (" + e.Message + ")"); }
+    }
+    var images = new JsonArray();
+    string? photo = (string?)Valeur(f, "P18");
+    if (photo != null)
+        images.Add(new JsonObject
+        {
+            ["Attribution"] = "Wikimedia Commons", ["Caption"] = nom,
+            ["Images"] = new JsonArray
+            {
+                new JsonObject { ["Url"] = MiniatureCommons(photo, 330), ["Width"] = 330, ["Height"] = 220 },
+                new JsonObject { ["Url"] = MiniatureCommons(photo, 960), ["Width"] = 960, ["Height"] = 640 }
+            }
+        });
+    var fiche = new JsonObject
+    {
+        ["Name"] = nom, ["Latitude"] = la, ["Longitude"] = lo,
+        ["BoundingBox"] = new JsonArray(la - 0.15, lo - 0.25, la + 0.15, lo + 0.25),
+        ["LayoutType"] = 2, ["Overview"] = intro, ["Images"] = images
+    };
+    Console.WriteLine(">>> Voyage : page de " + nom + " (" + code + "), intro " + intro.Length + " caracteres, " + images.Count + " photo(s)");
+    // Le C# (AppExResponseValidator.IsValidAppExResponse) compare le TEXTE exact du debut et de la fin :
+    // {"BdiGeneric_BingResponse_1_0":{"AppNS":"AppEx","Responses":[{"Response":"...."}]}} (AppNS obligatoire, sans espaces)
+    string texte = "{\"BdiGeneric_BingResponse_1_0\":{\"AppNS\":\"AppEx\",\"Responses\":[{\"Response\":"
+                 + JsonSerializer.Serialize(fiche.ToJsonString()) + "}]}}";
+    return Results.Text(texte, "application/json");
+});
+// Legende de la grande photo (DestinationsHeroInfo) : {HeroAttribution, HeroCaption}
+app.MapGet("/destinations/{code}/img/info.json", async (string code) =>
+{
+    string nom = "";
+    if (System.Text.RegularExpressions.Regex.IsMatch(code, "^Q[0-9]+$"))
+        try { nom = NomWikidata((await EntitesWikidata(new[] { code }, "fr")).GetValueOrDefault(code), "fr"); } catch { }
+    return Results.Text(new JsonObject { ["HeroAttribution"] = "Wikimedia Commons", ["HeroCaption"] = nom }.ToJsonString(), "application/json");
+});
+// ===================== FIN VOYAGE =====================
+
 // Tuile transparente de 256 x 256 pixels (calque des noms en attendant mieux)
 byte[] tuileVide = Png(256, 256, new byte[256 * 256 * 4]);
 app.MapGet("/retiled/tuile-vide.png", () => Results.File(tuileVide, "image/png"));

@@ -69,6 +69,14 @@
         "https://www.20minutes.fr/feeds/rss-culture.xml",
         "https://www.lemonde.fr/culture/rss_full.xml"
       ]
+    },
+    {
+      "id": "voyage",
+      "title": "Voyage",
+      "feeds": [
+        "https://www.20minutes.fr/feeds/rss-voyage.xml",
+        "https://www.lemonde.fr/voyage/rss_full.xml"
+      ]
     }
   ],
   "EN-US": [
