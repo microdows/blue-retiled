@@ -5,7 +5,9 @@ using System.Text.Json.Nodes;
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
 app.Urls.Add("http://0.0.0.0:5232");
-app.Urls.Add("http://0.0.0.0:80");
+// Port 80 seulement hors Docker (dans le conteneur, le serveur tourne sans droits admin : port 5232 seul,
+// le tunnel Cloudflare pointe dessus)
+if (Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER") != "true") app.Urls.Add("http://0.0.0.0:80");
 
 app.Use(async (context, next) =>
 

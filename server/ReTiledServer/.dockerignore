@@ -1,0 +1,6 @@
+bin/
+obj/
+api-keys.json
+wuident.cab
+wuident.txt
+*.pfx
